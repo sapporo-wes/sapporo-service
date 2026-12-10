@@ -22,19 +22,19 @@ RUN_ID=$(curl -s -X POST $SAPPORO_ENDPOINT/runs \
   }' | jq -r .run_id)
 ```
 
-Required fields: `workflow_type`, `workflow_type_version`, `workflow_url`, `workflow_engine`.
+Required fields: `workflow_type`, `workflow_type_version`, `workflow_url`. `workflow_engine` is optional if the server has a default engine for the workflow type.
 
 ## 3. Poll
 
 ```bash
 curl -s $SAPPORO_ENDPOINT/runs/$RUN_ID/status | jq -r .state
-# QUEUED → INITIALIZING → RUNNING → COMPLETE | EXECUTOR_ERROR | SYSTEM_ERROR
+# INITIALIZING → QUEUED → RUNNING → COMPLETE | EXECUTOR_ERROR | SYSTEM_ERROR
 ```
 
 ## 4. Outputs
 
 ```bash
-curl -s $SAPPORO_ENDPOINT/runs/$RUN_ID/outputs | jq .outputs          # list
+curl -s $SAPPORO_ENDPOINT/runs/$RUN_ID/outputs | jq .outputs          # object: file path -> {class, location, basename}
 curl -s -o out.zip "$SAPPORO_ENDPOINT/runs/$RUN_ID/outputs?download=true"  # zip
 curl -s -o file.txt "$SAPPORO_ENDPOINT/runs/$RUN_ID/outputs/file.txt"      # single file
 ```

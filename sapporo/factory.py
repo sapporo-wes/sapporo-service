@@ -1,16 +1,17 @@
 import json
 from functools import cache
+from pathlib import PurePosixPath
 from typing import Any
 
 from pydantic import TypeAdapter
 
-from sapporo.config import SAPPORO_WES_SPEC_VERSION, get_config
+from sapporo.config import GA4GH_WES_SPEC_VERSION, SAPPORO_WES_SPEC_VERSION, RunDirStructureKeys, get_config
 from sapporo.schemas import (
     DefaultWorkflowEngineParameter,
     ExecutableWorkflows,
-    FileObject,
     Log,
     Organization,
+    OutputObject,
     OutputsListResponse,
     RunLog,
     RunRequest,
@@ -21,7 +22,7 @@ from sapporo.schemas import (
     WorkflowEngineVersion,
     WorkflowTypeVersion,
 )
-from sapporo.utils import now_str, sapporo_version
+from sapporo.utils import normalize_time_str, now_str, sapporo_version
 
 
 @cache
@@ -44,9 +45,15 @@ def create_service_info() -> ServiceInfo:
     wf_engine_versions = TypeAdapter(dict[str, WorkflowEngineVersion]).validate_python(
         file_obj.get("workflow_engine_versions", {})
     )
-    default_wf_engine_params = TypeAdapter(dict[str, list[DefaultWorkflowEngineParameter]]).validate_python(
-        file_obj.get("default_workflow_engine_parameters", {})
-    )
+    # The file groups the parameters by engine name, and the response is the flat array of WES
+    default_wf_engine_params = [
+        param.model_copy(update={"workflow_engine": wf_engine})
+        for wf_engine, params in TypeAdapter(dict[str, list[DefaultWorkflowEngineParameter]])
+        .validate_python(file_obj.get("default_workflow_engine_parameters", {}))
+        .items()
+        for param in params
+    ]
+    default_wf_engines = TypeAdapter(dict[str, str]).validate_python(file_obj.get("default_workflow_engines", {}))
 
     now = now_str()
 
@@ -54,9 +61,9 @@ def create_service_info() -> ServiceInfo:
         id=file_obj.get("id", "sapporo-service"),
         name=file_obj.get("name", "sapporo-service"),
         type=ServiceType(
-            group=file_obj.get("type", {}).get("group", "sapporo-wes"),
+            group=file_obj.get("type", {}).get("group", "org.ga4gh"),
             artifact=file_obj.get("type", {}).get("artifact", "wes"),
-            version=file_obj.get("type", {}).get("version", f"sapporo-wes-{SAPPORO_WES_SPEC_VERSION}"),
+            version=file_obj.get("type", {}).get("version", GA4GH_WES_SPEC_VERSION),
         ),
         description=file_obj.get("description", "The instance of the Sapporo-WES."),
         organization=Organization(
@@ -72,10 +79,13 @@ def create_service_info() -> ServiceInfo:
         version=file_obj.get("version", sapporo_version()),
         environment=file_obj.get("environment"),
         workflow_type_versions=wf_type_versions,
-        supported_wes_versions=file_obj.get("supported_wes_versions", [f"sapporo-wes-{SAPPORO_WES_SPEC_VERSION}"]),
+        supported_wes_versions=file_obj.get(
+            "supported_wes_versions", [GA4GH_WES_SPEC_VERSION, f"sapporo-wes-{SAPPORO_WES_SPEC_VERSION}"]
+        ),
         supported_filesystem_protocols=file_obj.get("supported_filesystem_protocols", ["http", "https", "file"]),
         workflow_engine_versions=wf_engine_versions,
         default_workflow_engine_parameters=default_wf_engine_params,
+        default_workflow_engines=default_wf_engines,
         system_state_counts={},  # Empty dict to enable caching
         auth_instructions_url=file_obj.get(
             "auth_instructions_url", "https://github.com/sapporo-wes/sapporo-service/blob/main/README.md#authentication"
@@ -84,12 +94,55 @@ def create_service_info() -> ServiceInfo:
     )
 
 
+def _read_time(run_id: str, key: RunDirStructureKeys) -> str | None:
+    """Read start_time or end_time of a run. None when the file is missing or empty."""
+    from sapporo.run_io import read_file
+
+    time_str: str | None = read_file(run_id, key)
+    return normalize_time_str(time_str) if time_str else None
+
+
+def _read_outputs(run_id: str) -> dict[str, OutputObject] | None:
+    """Read outputs.json, a list of file_name and file_url, as the outputs object of a response.
+
+    None when the run has not written the list. An item without both strings is left out.
+    """
+    from sapporo.run_io import read_file
+
+    outputs = read_file(run_id, "outputs")
+    if not isinstance(outputs, list):
+        return None
+    result: dict[str, OutputObject] = {}
+    for output in outputs:
+        if not isinstance(output, dict):
+            continue
+        file_name, file_url = output.get("file_name"), output.get("file_url")
+        if isinstance(file_name, str) and isinstance(file_url, str):
+            result[file_name] = OutputObject(location=file_url, basename=PurePosixPath(file_name).name)
+    return result
+
+
+def _read_system_logs(run_id: str) -> list[str] | None:
+    """Read system_logs.json as a list of strings.
+
+    The file is expected to hold a list of strings. Content of another shape is kept as text, so that
+    a file that a run left half-written or that a custom run.sh wrote does not fail the request.
+    """
+    from sapporo.run_io import read_file
+
+    content = read_file(run_id, "system_logs")
+    if content is None or content == "":
+        return None
+    if not isinstance(content, list):
+        return [content if isinstance(content, str) else json.dumps(content)]
+    return [item if isinstance(item, str) else json.dumps(item) for item in content]
+
+
 def create_run_log(run_id: str) -> RunLog:
     from sapporo.run_io import read_file, read_state
 
     # Use local var. for type hint
     request: RunRequest | None = read_file(run_id, "run_request")
-    outputs: list[FileObject] | None = read_file(run_id, "outputs")
 
     return RunLog(
         run_id=run_id,
@@ -98,7 +151,7 @@ def create_run_log(run_id: str) -> RunLog:
         run_log=create_log(run_id),
         task_logs_url=None,  # not used
         task_logs=None,  # not used
-        outputs=outputs,
+        outputs=_read_outputs(run_id),
     )
 
 
@@ -107,12 +160,12 @@ def create_log(run_id: str) -> Log:
 
     # Use local var. for type hint
     cmd: list[str] | None = read_file(run_id, "cmd")
-    start_time: str | None = read_file(run_id, "start_time")
-    end_time: str | None = read_file(run_id, "end_time")
+    start_time = _read_time(run_id, "start_time")
+    end_time = _read_time(run_id, "end_time")
     stdout: str | None = read_file(run_id, "stdout")
     stderr: str | None = read_file(run_id, "stderr")
     exit_code: int | None = read_file(run_id, "exit_code")
-    system_logs: list[str] | None = read_file(run_id, "system_logs")
+    system_logs = _read_system_logs(run_id)
 
     return Log(
         name=None,  # not used
@@ -135,9 +188,9 @@ def create_run_status(run_id: str) -> RunStatus:
 def create_run_summary(run_id: str) -> RunSummary:
     from sapporo.run_io import read_file, read_state
 
+    start_time = _read_time(run_id, "start_time")
+    end_time = _read_time(run_id, "end_time")
     # Use local var. for type hint
-    start_time: str | None = read_file(run_id, "start_time")
-    end_time: str | None = read_file(run_id, "end_time")
     run_request: RunRequest | None = read_file(run_id, "run_request")
     if run_request is None:
         tags: dict[str, str] = {}
@@ -156,14 +209,7 @@ def create_run_summary(run_id: str) -> RunSummary:
 
 
 def create_outputs_list_response(run_id: str) -> OutputsListResponse:
-    from sapporo.run_io import read_file
-
-    # Use local var. for type hint
-    outputs: list[FileObject] | None = read_file(run_id, "outputs")
-
-    return OutputsListResponse(
-        outputs=outputs or [],
-    )
+    return OutputsListResponse(outputs=_read_outputs(run_id) or {})
 
 
 @cache

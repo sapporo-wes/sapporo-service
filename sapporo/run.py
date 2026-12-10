@@ -178,6 +178,7 @@ def _reconcile_run(run_id: str) -> bool:
         run_id,
         f"Reconciled run (previous state: {state.value}, reason: {reason}). The process was no longer running.",
     )
+    _sync_run_db(run_id)
 
     return True
 
@@ -214,7 +215,9 @@ def wf_engine_params_to_str(run_request: RunRequestForm) -> str:
     wf_engine_params = run_request.workflow_engine_parameters
     if wf_engine_params is None:
         service_info = create_service_info()
-        default_wf_engine_params = service_info.default_workflow_engine_parameters.get(wf_engine or "", [])
+        default_wf_engine_params = [
+            param for param in service_info.default_workflow_engine_parameters if param.workflow_engine == wf_engine
+        ]
         for param in default_wf_engine_params:
             params.append(param.name or "")
             params.append(param.default_value or "")
@@ -358,11 +361,16 @@ def fork_run(run_id: str) -> "Popen[str]":
     with stdout.open(mode="w", encoding="utf-8") as f_stdout, stderr.open(mode="w", encoding="utf-8") as f_stderr:
         # The configured run.sh with the run directory as its only argument, without a shell
         process = Popen(cmd, cwd=str(run_dir), env=env, encoding="utf-8", stdout=f_stdout, stderr=f_stderr)  # noqa: S603
-    # Reap the child process in a background thread to prevent zombie processes
-    reaper = Thread(target=process.wait, daemon=True)
+    reaper = Thread(target=_reap_run, args=(run_id, process), daemon=True)
     reaper.start()
     LOGGER.debug("Run forked: run_id=%s, pid=%d", run_id, process.pid or -1)
     return process
+
+
+def _reap_run(run_id: str, process: "Popen[str]") -> None:
+    """Wait for run.sh, so that it does not stay as a zombie, and index the state that it left."""
+    process.wait()
+    _sync_run_db(run_id)
 
 
 async def _wait_for_run_pid(run_id: str, process: "Popen[str]") -> None:
@@ -376,8 +384,25 @@ async def _wait_for_run_pid(run_id: str, process: "Popen[str]") -> None:
     LOGGER.warning("run.sh of run %s has not written run.pid within %.0f seconds", run_id, RUN_PID_WAIT_SECONDS)
 
 
+# How long post_run_task waits for run.sh to write its first state before it indexes the run
+RUN_STATE_WAIT_SECONDS = 0.5
+
+
+async def _wait_for_run_sh_state(run_id: str, process: "Popen[str]") -> None:
+    """Wait until run.sh has replaced QUEUED or has exited, so that the index gets the state of the started run.
+
+    The bundled run.sh writes RUNNING right after run.pid. A run.sh that only submits a job leaves
+    QUEUED until the job starts, so the wait is short.
+    """
+    deadline = time.monotonic() + RUN_STATE_WAIT_SECONDS
+    while time.monotonic() < deadline:
+        if process.poll() is not None or read_state(run_id) != State.QUEUED:
+            return
+        await asyncio.sleep(0.05)
+
+
 # Reported as the exit code when the run fails before run.sh is ever started, so that the run log
-# carries a failure exit code instead of null.
+# carries a failure exit code.
 POST_RUN_TASK_FAILURE_EXIT_CODE = 1
 
 
@@ -388,6 +413,7 @@ async def post_run_task(run_id: str, run_request: RunRequestForm) -> None:
         await download_wf_attachment(run_id, run_request)
         process = fork_run(run_id)
         await _wait_for_run_pid(run_id, process)
+        await _wait_for_run_sh_state(run_id, process)
     except RunPreparationAbortedError:
         _settle_aborted_preparation(run_id)
     except Exception as e:
@@ -402,6 +428,8 @@ async def post_run_task(run_id: str, run_request: RunRequestForm) -> None:
         append_system_logs(run_id, error_msg)
     finally:
         _PREPARING_RUNS.discard(run_id)
+        # Whatever state the preparation ended in, it goes to the index now
+        await asyncio.to_thread(_sync_run_db, run_id)
 
 
 def _settle_aborted_preparation(run_id: str) -> None:
@@ -483,6 +511,8 @@ def cancel_run_task(run_id: str) -> None:
                 LOGGER.warning("Process %d not found when canceling run %s", pid, run_id)
             except PermissionError:
                 LOGGER.warning("Permission denied when canceling run %s (pid=%d)", run_id, pid)
+    if state in (State.INITIALIZING, State.QUEUED, State.RUNNING):
+        _sync_run_db(run_id)
 
 
 # Kept when a run is deleted, so that the run stays listed as DELETED and stays attributable to
@@ -523,6 +553,7 @@ def delete_run_task(run_id: str) -> None:
 
     # 2. Transition to DELETING immediately (non-blocking).
     write_file(run_id, "state", State.DELETING)
+    _sync_run_db(run_id)
 
     # 3. Delete run-related files.
     run_dir = resolve_run_dir(run_id)
@@ -540,13 +571,14 @@ def delete_run_task(run_id: str) -> None:
 
 
 def _sync_run_db(run_id: str) -> None:
+    """Index the state that the run directory holds now. The run itself never fails on the index."""
     # Avoid circular import
     from sapporo.database import sync_run_db
 
     try:
         sync_run_db(run_id)
     except Exception as e:
-        LOGGER.warning("Could not update the run index after deleting run %s: %s", run_id, e)
+        LOGGER.warning("Could not update the run index of run %s: %s", run_id, e)
 
 
 def resolve_output_file(run_id: str, path: str) -> Path:

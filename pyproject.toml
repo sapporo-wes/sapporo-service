@@ -53,6 +53,7 @@ Repository = "https://github.com/sapporo-wes/sapporo-service.git"
 tests = [
     "httpx2", # Required by starlette.testclient (successor of httpx, same author)
     "hypothesis",
+    "jsonschema", # Validates responses against the bundled GA4GH WES schema
     "mutmut",
     "mypy",
     "pytest-asyncio",

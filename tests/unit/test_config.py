@@ -6,7 +6,7 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from sapporo.config import PKG_DIR, AppConfig, get_config
+from sapporo.config import PKG_DIR, AppConfig, drop_null_types, get_config
 
 # === AppConfig defaults ===
 
@@ -41,8 +41,8 @@ def test_app_config_default_run_sh() -> None:
     assert AppConfig().run_sh == PKG_DIR.joinpath("run.sh")
 
 
-def test_app_config_default_url_prefix_is_empty() -> None:
-    assert AppConfig().url_prefix == ""
+def test_app_config_default_url_prefix_is_wes_base_path() -> None:
+    assert AppConfig().url_prefix == "/ga4gh/wes/v1"
 
 
 def test_app_config_default_allow_origin_is_star() -> None:
@@ -76,6 +76,27 @@ def test_app_config_cancel_grace_seconds_negative_raises() -> None:
 
 def test_app_config_default_base_url() -> None:
     config = AppConfig()
+    assert config.base_url == f"http://{config.host}:1122/ga4gh/wes/v1"
+
+
+@pytest.mark.parametrize(
+    ("url_prefix", "expected"),
+    [
+        ("", ""),
+        ("/", ""),
+        ("  ", ""),
+        ("/sapporo/api", "/sapporo/api"),
+        ("/sapporo/api/", "/sapporo/api"),
+        ("sapporo/api", "/sapporo/api"),
+        ("//sapporo//", "/sapporo"),
+    ],
+)
+def test_app_config_url_prefix_is_normalized(url_prefix: str, expected: str) -> None:
+    assert AppConfig(url_prefix=url_prefix).url_prefix == expected
+
+
+def test_app_config_empty_url_prefix_gives_base_url_without_path() -> None:
+    config = AppConfig(url_prefix="")
     assert config.base_url == f"http://{config.host}:1122"
 
 
@@ -196,3 +217,103 @@ def test_get_config_snapshot_interval_positive_int_accepted(interval: int) -> No
     sys.argv = ["sapporo", "--snapshot-interval", str(interval)]
     config = get_config()
     assert config.snapshot_interval == interval
+
+
+# === drop_null_types ===
+
+
+def test_drop_null_types_inlines_the_only_other_alternative() -> None:
+    schema = {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "A name", "title": "Name"}
+
+    assert drop_null_types(schema) == {"type": "string", "description": "A name", "title": "Name"}
+
+
+def test_drop_null_types_removes_null_default() -> None:
+    schema = {"anyOf": [{"type": "integer"}, {"type": "null"}], "default": None}
+
+    assert drop_null_types(schema) == {"type": "integer"}
+
+
+def test_drop_null_types_keeps_a_default_that_is_not_null() -> None:
+    schema = {"anyOf": [{"type": "boolean"}, {"type": "null"}], "default": False}
+
+    assert drop_null_types(schema) == {"type": "boolean", "default": False}
+
+
+def test_drop_null_types_keeps_the_other_alternatives_as_any_of() -> None:
+    schema = {"anyOf": [{"type": "object"}, {"type": "string"}, {"type": "null"}]}
+
+    assert drop_null_types(schema) == {"anyOf": [{"type": "object"}, {"type": "string"}]}
+
+
+def test_drop_null_types_keeps_a_reference_next_to_its_description() -> None:
+    schema = {"anyOf": [{"$ref": "#/components/schemas/State"}, {"type": "null"}], "description": "The state"}
+
+    assert drop_null_types(schema) == {"$ref": "#/components/schemas/State", "description": "The state"}
+
+
+def test_drop_null_types_reaches_nested_schemas() -> None:
+    document = {
+        "paths": {"/runs": {"get": {"parameters": [{"schema": {"anyOf": [{"type": "string"}, {"type": "null"}]}}]}}},
+        "components": {
+            "schemas": {
+                "Log": {
+                    "properties": {
+                        "cmd": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}]},
+                        "inner": {"items": {"anyOf": [{"type": "integer"}, {"type": "null"}]}, "type": "array"},
+                    }
+                }
+            }
+        },
+    }
+
+    assert drop_null_types(document) == {
+        "paths": {"/runs": {"get": {"parameters": [{"schema": {"type": "string"}}]}}},
+        "components": {
+            "schemas": {
+                "Log": {
+                    "properties": {
+                        "cmd": {"type": "array", "items": {"type": "string"}},
+                        "inner": {"items": {"type": "integer"}, "type": "array"},
+                    }
+                }
+            }
+        },
+    }
+
+
+def test_drop_null_types_leaves_a_schema_without_null_alternative_unchanged() -> None:
+    schema = {"anyOf": [{"type": "object"}, {"type": "string"}], "default": None, "example": {"a": None}}
+
+    assert drop_null_types(schema) == schema
+
+
+_json_values = st.recursive(
+    st.none() | st.booleans() | st.integers() | st.text(max_size=8),
+    lambda children: (
+        st.lists(children, max_size=4)
+        | st.dictionaries(
+            st.sampled_from(["anyOf", "type", "default", "items", "properties", "x"]), children, max_size=4
+        )
+    ),
+    max_leaves=20,
+)
+
+
+def _has_null_alternative(node: object) -> bool:
+    if isinstance(node, list):
+        return any(_has_null_alternative(item) for item in node)
+    if isinstance(node, dict):
+        any_of = node.get("anyOf")
+        if isinstance(any_of, list) and {"type": "null"} in any_of:
+            return True
+        return any(_has_null_alternative(value) for value in node.values())
+    return False
+
+
+@given(document=_json_values)
+def test_drop_null_types_pbt_leaves_no_null_alternative_and_is_idempotent(document: object) -> None:
+    result = drop_null_types(document)
+
+    assert not _has_null_alternative(result)
+    assert drop_null_types(result) == result

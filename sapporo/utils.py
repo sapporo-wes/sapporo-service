@@ -32,11 +32,23 @@ def now_str() -> str:
 def time_str_to_dt(time_str: str) -> datetime:
     """Parse a time of a run directory into an aware datetime.
 
-    A time without a UTC offset is read as UTC: run.sh writes end_time.txt with `date -u` and no
-    offset, and the index stores only aware datetimes.
+    A time without a UTC offset is read as UTC: a run.sh can write the output of `date -u` without
+    an offset, and the index stores only aware datetimes.
     """
     dt = datetime.fromisoformat(time_str)
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def normalize_time_str(time_str: str) -> str:
+    """Return a time of a run directory with a UTC offset, as the WES schema describes it.
+
+    A value that cannot be parsed is returned as it is, so that the response still shows what the
+    run directory holds.
+    """
+    try:
+        return dt_to_time_str(time_str_to_dt(time_str))
+    except ValueError:
+        return time_str
 
 
 def dt_to_time_str(dt: datetime) -> str:

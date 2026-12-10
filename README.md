@@ -10,7 +10,7 @@
 
 The sapporo-service is a standard implementation of the [Global Alliance for Genomics and Health](https://www.ga4gh.org) (GA4GH) [Workflow Execution Service](https://github.com/ga4gh/workflow-execution-service-schemas) (WES) API specification. WES provides a standardized way to submit, monitor, and retrieve results from computational workflows across different platforms.
 
-The service builds on GA4GH WES 1.1.0 with additional capabilities defined in the [sapporo-wes-2.1.0 specification](https://petstore.swagger.io/?url=https://raw.githubusercontent.com/sapporo-wes/sapporo-service/main/openapi/sapporo-wes-spec-2.1.0.yml), including output file downloads, [RO-Crate](https://www.researchobject.org/ro-crate/) metadata generation, run deletion, and JWT authentication. Each workflow engine runs inside its own Docker container, so the service does not require any engine-specific installation.
+The service builds on GA4GH WES 1.1.0 with additional capabilities defined in the [sapporo-wes-2.2.0 specification](https://petstore.swagger.io/?url=https://raw.githubusercontent.com/sapporo-wes/sapporo-service/main/openapi/sapporo-wes-spec-2.2.0.yml), including output file downloads, [RO-Crate](https://www.researchobject.org/ro-crate/) metadata generation, run deletion, and JWT authentication. Each workflow engine runs inside its own Docker container, so the service does not require any engine-specific installation.
 
 ## Supported Workflow Engines
 

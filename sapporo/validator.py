@@ -31,7 +31,7 @@ def validate_run_request(
     wf_type: str,
     wf_type_version: str | None,
     tags: str | None,
-    wf_engine: str,
+    wf_engine: str | None,
     wf_engine_version: str | None,
     wf_engine_parameters: str | None,
     wf_url: str | None,
@@ -52,7 +52,7 @@ def validate_run_request(
         _tags = json.loads(tags) if tags is not None else {}
     except json.JSONDecodeError:
         raise_bad_request("Invalid JSON in tags.")
-    wf_engine, wf_engine_version = validate_wf_engine_type_and_version(wf_engine, wf_engine_version)
+    wf_engine, wf_engine_version = validate_wf_engine_type_and_version(wf_engine, wf_engine_version, wf_type)
     try:
         wf_engine_parameters = json.loads(wf_engine_parameters) if wf_engine_parameters is not None else None
     except json.JSONDecodeError:
@@ -124,15 +124,26 @@ def validate_wf_type_and_version(
 
 
 def validate_wf_engine_type_and_version(
-    wf_engine: str,
+    wf_engine: str | None,
     wf_engine_version: str | None = None,
+    wf_type: str | None = None,
 ) -> tuple[str, str | None]:
     """Validate the wf_engine and wf_engine_version.
 
-    wf_engine_version is optional (not required by the spec).
+    A request without wf_engine runs on the default engine of its workflow type. wf_engine_version
+    is optional, and WES requires wf_engine when it is given.
     """
     service_info = create_service_info()
     wf_engines = service_info.workflow_engine_versions.keys()
+    if not wf_engine:
+        if wf_engine_version:
+            raise_bad_request("workflow_engine is required when workflow_engine_version is given.")
+        default_wf_engine = service_info.default_workflow_engines.get(wf_type or "")
+        if default_wf_engine is None:
+            raise_bad_request(
+                f"workflow_engine is required: this service has no default workflow engine for workflow_type {wf_type}, please select from {wf_engines}"
+            )
+        wf_engine = default_wf_engine
     if wf_engine not in wf_engines:
         raise_bad_request(f"Invalid workflow_engine: {wf_engine}, please select from {wf_engines}")
 
@@ -145,8 +156,9 @@ def validate_run_id(run_id: str, username: str | None) -> None:
     Note: This function directly checks the run directory without using the database.
     Although this approach may seem confusing, it is based on the concept that the master data is stored in the run directory.
     """
-    if not _UUID_PATTERN.match(run_id):
-        raise_bad_request(f"Invalid run_id format: {run_id}")
+    # Only a UUID is used as a path below the run directory. Any other value is not a run of this service.
+    if not _UUID_PATTERN.fullmatch(run_id):
+        raise_not_found("Run ID", run_id)
     specific_run_dir = get_config().run_dir.joinpath(run_id[:2]).joinpath(run_id)
     if not specific_run_dir.exists():
         raise_not_found("Run ID", run_id)

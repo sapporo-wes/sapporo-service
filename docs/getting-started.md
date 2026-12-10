@@ -34,6 +34,7 @@ Submit a [CWL](https://www.commonwl.org/) workflow that runs quality control on 
 ```bash
 curl -fsSL -X POST \
   -F "workflow_type=CWL" \
+  -F "workflow_type_version=v1.2" \
   -F "workflow_url=https://raw.githubusercontent.com/sapporo-wes/sapporo-service/main/tests/resources/cwl/trimming_and_qc_remote.cwl" \
   -F 'workflow_params={
     "fastq_1": {
@@ -80,6 +81,8 @@ Once the run reaches `COMPLETE`, list the output files:
 ```bash
 curl -fsSL localhost:1122/runs/${RUN_ID}/outputs | jq .
 ```
+
+Each key of `outputs` is the path of an output file, and `location` is the URL of that file.
 
 Download all outputs as a zip archive:
 

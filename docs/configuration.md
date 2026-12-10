@@ -24,7 +24,7 @@ options:
   --executable-workflows PATH      Path to the executable_workflows.json file
   --run-sh PATH                    Path to the run.sh script
   --url-prefix str                 URL prefix for the service endpoints
-                                   (default: '', e.g., /sapporo/api)
+                                   (default: /ga4gh/wes/v1)
   --base-url str                   Base URL for downloading the output files
                                    of the executed runs
                                    (default: http://{host}:{port}{url_prefix})
@@ -55,7 +55,7 @@ All CLI options can be set via environment variables with the `SAPPORO_` prefix:
 | `--service-info` | `SAPPORO_SERVICE_INFO` | Built-in default |
 | `--executable-workflows` | `SAPPORO_EXECUTABLE_WORKFLOWS` | Built-in default |
 | `--run-sh` | `SAPPORO_RUN_SH` | Built-in default |
-| `--url-prefix` | `SAPPORO_URL_PREFIX` | `""` |
+| `--url-prefix` | `SAPPORO_URL_PREFIX` | `/ga4gh/wes/v1` |
 | `--base-url` | `SAPPORO_BASE_URL` | `http://{host}:{port}{url_prefix}` |
 | `--allow-origin` | `SAPPORO_ALLOW_ORIGIN` | `*` |
 | `--auth-config` | `SAPPORO_AUTH_CONFIG` | Built-in default |
@@ -83,11 +83,33 @@ The flags apply to the engine container only. Containers that the engine starts 
 
 Priority: CLI arguments > Environment variables > Default values.
 
+## URL Prefix
+
+`--url-prefix` is the path under which sapporo serves the API. The default is `/ga4gh/wes/v1`, the default path of the WES specification. sapporo answers a request with the prefix and the same request without the prefix: with the default, `/ga4gh/wes/v1/service-info` and `/service-info` return the same response.
+
+The prefix is part of the default `--base-url`, so the download URLs of the output files and the server URL in the OpenAPI document include it. The Swagger UI at `/docs` also loads the OpenAPI document from a URL under the prefix.
+
+If a reverse proxy serves sapporo under another path, set `--url-prefix` to that path. This works whether the proxy removes the path before it forwards a request or keeps it. Also set `--base-url` to the URL that clients use, so that clients can reach the download URLs. To serve the API without a prefix only, set `--url-prefix` to an empty string.
+
 ## service_info.json
 
 Customize the response of `GET /service-info` by providing a JSON file via `--service-info`. The default is bundled at `sapporo/service_info.json`.
 
-The file is **partially merged** with built-in defaults: fields present in the file override the defaults, while missing fields fall back to built-in values. This means you only need to specify the fields you want to customize.
+sapporo merges the file with built-in defaults: a field in the file replaces the default, and a field that the file does not have keeps the built-in value. You only need to write the fields that you want to change.
+
+Two fields have a format of their own:
+
+- `default_workflow_engine_parameters` is an object in the file. Each key is an engine name, and each value is the array of parameters that sapporo passes to that engine if a request has no `workflow_engine_parameters`. `GET /service-info` returns these parameters as one array, and each item has the engine name in `workflow_engine`.
+- `default_workflow_engines` is an object. Each key is a workflow type, and each value is the engine that runs a `POST /runs` request without `workflow_engine`. Each key must be a type of `workflow_type_versions`, and each value must be an engine of `workflow_engine_versions`. Otherwise sapporo does not start. If a type has no entry, a request of that type must name its engine.
+
+```json
+{
+  "default_workflow_engines": { "CWL": "cwltool", "WDL": "cromwell" },
+  "default_workflow_engine_parameters": {
+    "snakemake": [{ "name": "--cores", "type": "int", "default_value": "1" }]
+  }
+}
+```
 
 `POST /runs` rejects `workflow_engine_parameters` that contain `;`, `|`, `&`, `$`, `` ` ``, `(`, `)`, `{`, `}`, `!`, a newline, a carriage return or a NUL character. The `name` and `default_value` of `default_workflow_engine_parameters` must not contain these characters either, because `run.sh` receives the defaults in the same way. If a default contains one of them, sapporo does not start.
 
@@ -138,7 +160,7 @@ the following:
 - Download all outputs as zip: `GET /runs/{run_id}/outputs?download=true`
 - Download a specific file: `GET /runs/{run_id}/outputs/{path}`
 - Configure the base URL for downloads using `--base-url` or `SAPPORO_BASE_URL`. Files are accessible at `{base_url}/runs/{run_id}/outputs/{path}`.
-- File names are used as the engine wrote them, so every output can be addressed. `file_url` in the outputs list percent-encodes the path.
+- File names are used as the engine wrote them, so every output can be addressed. `location` in the outputs list percent-encodes the path.
 - A symlink in `outputs/` is served when its target is inside the run directory (for example a Nextflow `publishDir` in `symlink` mode, which points into the work directory under `exe/`). A symlink to a directory is followed by the same rule, so the files inside it appear in the outputs list, in the ZIP download and in the RO-Crate. A symlink whose target is outside the run directory is rejected with 400 and left out of the ZIP download and the RO-Crate.
 
 ## Run Cleanup

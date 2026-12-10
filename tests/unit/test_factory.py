@@ -2,6 +2,10 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
 if TYPE_CHECKING:
     from pytest_mock import MockerFixture
 
@@ -44,7 +48,10 @@ def test_create_service_info_uses_defaults_for_missing_fields(mocker: "MockerFix
     result = create_service_info()
     assert result.id == "sapporo-service"
     assert result.name == "sapporo-service"
-    assert result.supported_wes_versions == ["sapporo-wes-2.1.0"]
+    assert result.type.model_dump() == {"group": "org.ga4gh", "artifact": "wes", "version": "1.1.0"}
+    assert result.supported_wes_versions == ["1.1.0", "sapporo-wes-2.2.0"]
+    assert result.default_workflow_engine_parameters == []
+    assert result.default_workflow_engines == {}
 
 
 def test_create_service_info_is_cached(mocker: "MockerFixture", tmp_path: Path) -> None:
@@ -187,3 +194,195 @@ def test_create_run_log_with_minimal_run_dir(mocker: "MockerFixture", tmp_path: 
     assert run_log.run_log.start_time == "2024-01-15T10:30:00Z"
     assert run_log.run_log.end_time == "2024-01-15T10:35:00Z"
     assert run_log.run_log.exit_code == 0
+
+
+# === create_service_info: default engines and default engine parameters ===
+
+
+def test_create_service_info_flattens_default_engine_parameters_of_the_file(
+    mocker: "MockerFixture", tmp_path: Path
+) -> None:
+    from sapporo.config import AppConfig
+
+    service_info_path = tmp_path.joinpath("service_info.json")
+    service_info_path.write_text(
+        json.dumps(
+            {
+                "default_workflow_engine_parameters": {
+                    "snakemake": [{"name": "--cores", "type": "int", "default_value": "1"}, {"name": "--use-conda"}],
+                    "cwltool": [{"name": "--debug"}],
+                    "nextflow": [],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    mock_get_config(mocker, AppConfig(service_info=service_info_path))
+
+    params = create_service_info().default_workflow_engine_parameters
+
+    assert [p.model_dump(exclude_none=True) for p in params] == [
+        {"name": "--cores", "type": "int", "default_value": "1", "workflow_engine": "snakemake"},
+        {"name": "--use-conda", "workflow_engine": "snakemake"},
+        {"name": "--debug", "workflow_engine": "cwltool"},
+    ]
+
+
+def test_create_service_info_bundled_default_engines_name_supported_types_and_engines(
+    mocker: "MockerFixture", tmp_path: Path
+) -> None:
+    from sapporo.app import _validate_default_wf_engines
+    from sapporo.config import AppConfig
+
+    mock_get_config(mocker, AppConfig(run_dir=tmp_path))
+
+    service_info = create_service_info()
+
+    assert set(service_info.default_workflow_engines) == set(service_info.workflow_type_versions)
+    _validate_default_wf_engines(service_info)  # Should not raise
+
+
+# === outputs of a run ===
+
+
+def _run_with_outputs_json(mocker: "MockerFixture", tmp_path: Path, content: str | None) -> str:
+    from sapporo.config import AppConfig
+
+    from .conftest import create_run_dir
+
+    mock_get_config(mocker, AppConfig(run_dir=tmp_path))
+    run_id = "aabbccdd-0000-0000-0000-00000000c001"
+    rd = create_run_dir(tmp_path, run_id)
+    if content is not None:
+        rd.joinpath(RUN_DIR_STRUCTURE["outputs"]).write_text(content, encoding="utf-8")
+    return run_id
+
+
+def test_create_run_log_without_outputs_json_has_no_outputs(mocker: "MockerFixture", tmp_path: Path) -> None:
+    from sapporo.factory import create_outputs_list_response, create_run_log
+
+    run_id = _run_with_outputs_json(mocker, tmp_path, None)
+
+    assert create_run_log(run_id).outputs is None
+    assert create_outputs_list_response(run_id).outputs == {}
+
+
+@pytest.mark.parametrize("content", ['{"file_name": "a.txt"}', '"a.txt"', "not json", "42", "null"])
+def test_create_run_log_with_outputs_json_that_is_not_a_list_has_no_outputs(
+    mocker: "MockerFixture", tmp_path: Path, content: str
+) -> None:
+    from sapporo.factory import create_outputs_list_response, create_run_log
+
+    run_id = _run_with_outputs_json(mocker, tmp_path, content)
+
+    assert create_run_log(run_id).outputs is None
+    assert create_outputs_list_response(run_id).outputs == {}
+
+
+def test_create_run_log_leaves_out_output_items_without_name_and_url(mocker: "MockerFixture", tmp_path: Path) -> None:
+    from sapporo.factory import create_run_log
+
+    items = [
+        {"file_name": "ok.txt", "file_url": "http://localhost/ok.txt"},
+        {"file_name": "no-url.txt"},
+        {"file_url": "http://localhost/no-name.txt"},
+        {"file_name": 1, "file_url": "http://localhost/1"},
+        "not an object",
+        None,
+    ]
+    run_id = _run_with_outputs_json(mocker, tmp_path, json.dumps(items))
+
+    outputs = create_run_log(run_id).outputs
+
+    assert outputs is not None
+    assert {name: output.model_dump(by_alias=True) for name, output in outputs.items()} == {
+        "ok.txt": {"class": "File", "location": "http://localhost/ok.txt", "basename": "ok.txt"}
+    }
+
+
+@settings(max_examples=30)
+@given(
+    files=st.dictionaries(
+        keys=st.text(min_size=1, max_size=30),
+        values=st.text(max_size=60),
+        max_size=6,
+    )
+)
+def test_read_outputs_pbt_keeps_every_file_name_and_url(files: dict[str, str]) -> None:
+    """Property: the outputs object has one entry for each item of outputs.json, with its URL as the location."""
+    from pathlib import PurePosixPath
+    from unittest.mock import patch
+
+    from sapporo.factory import _read_outputs
+
+    items = [{"file_name": name, "file_url": url} for name, url in files.items()]
+
+    with patch("sapporo.run_io.read_file", return_value=items):
+        outputs = _read_outputs("aabbccdd-0000-0000-0000-00000000c002")
+
+    assert outputs is not None
+    assert {name: output.location for name, output in outputs.items()} == files
+    assert all(output.basename == PurePosixPath(name).name for name, output in outputs.items())
+    assert all(output.class_ == "File" for output in outputs.values())
+
+
+# === times of a run ===
+
+
+@pytest.mark.parametrize(
+    ("written", "expected"),
+    [
+        ("2024-01-15T10:35:00", "2024-01-15T10:35:00Z"),
+        ("2024-01-15T10:35:00Z", "2024-01-15T10:35:00Z"),
+        ("garbage", "garbage"),
+        ("", None),
+    ],
+)
+def test_create_run_summary_returns_times_with_utc_offset(
+    mocker: "MockerFixture", tmp_path: Path, written: str, expected: str | None
+) -> None:
+    from sapporo.config import AppConfig
+    from sapporo.factory import create_log, create_run_summary
+
+    from .conftest import create_run_dir
+
+    mock_get_config(mocker, AppConfig(run_dir=tmp_path))
+    run_id = "aabbccdd-0000-0000-0000-00000000c003"
+    rd = create_run_dir(tmp_path, run_id, end_time=written)
+    rd.joinpath(RUN_DIR_STRUCTURE["start_time"]).write_text(written, encoding="utf-8")
+
+    summary = create_run_summary(run_id)
+    log = create_log(run_id)
+
+    assert (summary.start_time, summary.end_time) == (expected, expected)
+    assert (log.start_time, log.end_time) == (expected, expected)
+
+
+# === system logs of a run ===
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("[]", []),
+        ('["a", "b"]', ["a", "b"]),
+        ("", None),
+        ('"one message"', ["one message"]),
+        ("not json", ["not json"]),
+        ('{"error": "x"}', ['{"error": "x"}']),
+        ('["a", 1, {"k": null}]', ["a", "1", '{"k": null}']),
+    ],
+)
+def test_create_log_reads_system_logs_of_any_shape_as_list_of_strings(
+    mocker: "MockerFixture", tmp_path: Path, content: str, expected: list[str] | None
+) -> None:
+    from sapporo.config import AppConfig
+    from sapporo.factory import create_log
+
+    from .conftest import create_run_dir
+
+    mock_get_config(mocker, AppConfig(run_dir=tmp_path))
+    run_id = "aabbccdd-0000-0000-0000-00000000c004"
+    create_run_dir(tmp_path, run_id, system_logs_content=content)
+
+    assert create_log(run_id).system_logs == expected

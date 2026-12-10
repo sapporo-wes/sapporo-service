@@ -1,7 +1,7 @@
 import logging
 import os
 import socket
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,6 +13,7 @@ from hypothesis import strategies as st
 from sapporo.utils import (
     dt_to_time_str,
     mask_sensitive,
+    normalize_time_str,
     now_str,
     open_run_file,
     open_run_file_for_write,
@@ -494,3 +495,46 @@ def test_walk_within_run_visits_a_symlink_loop_once(tmp_path: Path) -> None:
 
 def test_walk_within_run_with_missing_root_yields_nothing(tmp_path: Path) -> None:
     assert list(walk_within_run(tmp_path / "missing", tmp_path)) == []
+
+
+# === normalize_time_str ===
+
+
+@pytest.mark.parametrize(
+    ("time_str", "expected"),
+    [
+        ("2024-01-15T10:35:00", "2024-01-15T10:35:00Z"),
+        ("2024-01-15T10:35:00Z", "2024-01-15T10:35:00Z"),
+        ("2024-01-15T10:35:00+00:00", "2024-01-15T10:35:00Z"),
+        ("2024-01-15T19:35:00+09:00", "2024-01-15T19:35:00+09:00"),
+        ("2024-01-15T10:35:00.987654", "2024-01-15T10:35:00Z"),
+    ],
+)
+def test_normalize_time_str_returns_time_with_utc_offset(time_str: str, expected: str) -> None:
+    assert normalize_time_str(time_str) == expected
+
+
+@pytest.mark.parametrize("time_str", ["", "not a time", "2024-13-45T99:99:99", "10:35"])
+def test_normalize_time_str_returns_unparsable_value_unchanged(time_str: str) -> None:
+    assert normalize_time_str(time_str) == time_str
+
+
+@given(dt=st.datetimes(min_value=datetime(1970, 1, 1), max_value=datetime(2100, 1, 1)))  # noqa: DTZ001
+def test_normalize_time_str_reads_time_without_offset_as_the_same_utc_instant(dt: datetime) -> None:
+    result = normalize_time_str(dt.isoformat(timespec="seconds"))
+
+    assert result.endswith("Z")
+    assert datetime.fromisoformat(result) == dt.replace(microsecond=0, tzinfo=UTC)
+
+
+@given(
+    dt=st.datetimes(min_value=datetime(1970, 1, 1), max_value=datetime(2100, 1, 1)),  # noqa: DTZ001
+    offset_minutes=st.integers(min_value=-14 * 60, max_value=14 * 60),
+)
+def test_normalize_time_str_keeps_the_instant_and_is_idempotent(dt: datetime, offset_minutes: int) -> None:
+    aware = dt.replace(microsecond=0, tzinfo=timezone(timedelta(minutes=offset_minutes)))
+
+    once = normalize_time_str(aware.isoformat())
+
+    assert datetime.fromisoformat(once) == aware
+    assert normalize_time_str(once) == once

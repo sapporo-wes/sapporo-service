@@ -365,7 +365,7 @@ function _write_outcome() {
     local code=$1
     local new_state=$2
     _write_control_file "${exit_code}" "${code}"
-    _write_control_file "${end_time}" "$(date -u +"%Y-%m-%dT%H:%M:%S")"
+    _write_control_file "${end_time}" "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
     _write_control_file "${state}" "${new_state}"
 }
 

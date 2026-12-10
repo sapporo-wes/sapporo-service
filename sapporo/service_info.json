@@ -70,6 +70,13 @@
       ]
     }
   },
+  "default_workflow_engines": {
+    "CWL": "cwltool",
+    "WDL": "cromwell",
+    "NFL": "nextflow",
+    "SMK": "snakemake",
+    "StreamFlow": "streamflow"
+  },
   "default_workflow_engine_parameters": {
     "snakemake": [
       {

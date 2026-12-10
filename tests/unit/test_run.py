@@ -313,14 +313,29 @@ def test_wf_engine_params_to_str_with_none_uses_defaults(mocker: "MockerFixture"
     _setup_config(mocker, tmp_path)
     from sapporo.run import wf_engine_params_to_str
 
-    # Mock create_service_info to return a service info with default params
+    # The bundled service_info.json has defaults for snakemake only
+    assert wf_engine_params_to_str(make_run_request_form(workflow_engine="snakemake")) == "--cores 1"
+    assert wf_engine_params_to_str(make_run_request_form(workflow_engine="cwltool")) == ""
+
+
+def test_wf_engine_params_to_str_with_none_uses_only_defaults_of_the_engine(
+    mocker: "MockerFixture", tmp_path: Path
+) -> None:
+    _setup_config(mocker, tmp_path)
+    from sapporo.run import wf_engine_params_to_str
+    from sapporo.schemas import DefaultWorkflowEngineParameter
+
     mock_si = MagicMock()
-    mock_si.default_workflow_engine_parameters = {}
+    mock_si.default_workflow_engine_parameters = [
+        DefaultWorkflowEngineParameter(name="--cores", default_value="2", workflow_engine="snakemake"),
+        DefaultWorkflowEngineParameter(name="--debug", workflow_engine="cwltool"),
+        DefaultWorkflowEngineParameter(name="--use-conda", workflow_engine="snakemake"),
+    ]
     mocker.patch("sapporo.run.create_service_info", return_value=mock_si)
 
-    req = make_run_request_form(workflow_engine_parameters=None)
-    result = wf_engine_params_to_str(req)
-    assert isinstance(result, str)
+    assert wf_engine_params_to_str(make_run_request_form(workflow_engine="snakemake")) == "--cores 2 --use-conda"
+    assert wf_engine_params_to_str(make_run_request_form(workflow_engine="cwltool")) == "--debug"
+    assert wf_engine_params_to_str(make_run_request_form(workflow_engine="nextflow")) == ""
 
 
 def test_wf_engine_params_to_str_empty_values_filtered(mocker: "MockerFixture", tmp_path: Path) -> None:
@@ -1170,11 +1185,15 @@ def test_reconcile_runs_pbt_only_non_terminal_reconciled(states: list[State]) ->
         tmp_path = Path(tmp)
         config = AppConfig(run_dir=tmp_path)
 
-        # Directly patch get_config at import time
+        # Directly patch get_config at import time. reconcile_runs also writes the run index.
+        import sapporo.database
         import sapporo.run_io
 
         original_get_config = sapporo.run_io.get_config  # type: ignore[attr-defined]
+        original_db_get_config = sapporo.database.get_config  # type: ignore[attr-defined]
         sapporo.run_io.get_config = lambda: config  # type: ignore[attr-defined, assignment]
+        sapporo.database.get_config = lambda: config  # type: ignore[attr-defined, assignment]
+        sapporo.database.create_db_engine.cache_clear()
 
         try:
             run_ids = []
@@ -1193,6 +1212,8 @@ def test_reconcile_runs_pbt_only_non_terminal_reconciled(states: list[State]) ->
                 assert read_state(run_id) in terminal_states
         finally:
             sapporo.run_io.get_config = original_get_config  # type: ignore[attr-defined]
+            sapporo.database.get_config = original_db_get_config  # type: ignore[attr-defined]
+            sapporo.database.create_db_engine.cache_clear()
 
 
 # === download_wf_attachment retry ===
@@ -2220,3 +2241,209 @@ async def test_wait_for_run_pid_gives_up_with_a_warning(
         await _wait_for_run_pid(run_id, process)
 
     assert "run.pid" in caplog.text
+
+
+# === run index: sapporo indexes the states that it writes or sees ===
+
+
+def _indexed_state(run_id: str) -> State | None:
+    from sapporo.database import Run, get_session
+
+    with get_session() as session:
+        run = session.get(Run, run_id)
+        return run.state if run is not None else None
+
+
+def _indexed_run_dir(tmp_path: Path, run_id: str, state: str) -> Path:
+    from sapporo.database import init_db
+
+    rd = create_run_dir(tmp_path, run_id, state=state)
+    init_db()
+    return rd
+
+
+def test_reap_run_indexes_the_state_that_run_sh_left(mocker: "MockerFixture", tmp_path: Path) -> None:
+    _setup_config(mocker, tmp_path)
+    from sapporo.run import _reap_run, write_file
+
+    run_id = "aabbccdd-0000-0000-0000-000000000e01"
+    _indexed_run_dir(tmp_path, run_id, "RUNNING")
+    process = MagicMock()
+    process.wait.side_effect = lambda: write_file(run_id, "state", State.EXECUTOR_ERROR)
+
+    _reap_run(run_id, process)
+
+    process.wait.assert_called_once_with()
+    assert _indexed_state(run_id) == State.EXECUTOR_ERROR
+
+
+def test_fork_run_reaps_run_sh_and_indexes_its_state(mocker: "MockerFixture", tmp_path: Path) -> None:
+    _setup_config(mocker, tmp_path)
+    from sapporo.run import fork_run
+
+    run_id = "aabbccdd-0000-0000-0000-000000000e02"
+    _indexed_run_dir(tmp_path, run_id, "INITIALIZING")
+    mock_process = MagicMock()
+    mocker.patch("sapporo.run.Popen", return_value=mock_process)
+
+    fork_run(run_id)
+
+    mock_process.wait.assert_called_once_with()
+    assert _indexed_state(run_id) == State.QUEUED
+
+
+@pytest.mark.asyncio
+async def test_post_run_task_indexes_running_after_run_sh_started(mocker: "MockerFixture", tmp_path: Path) -> None:
+    import asyncio
+
+    _setup_config(mocker, tmp_path)
+    from sapporo.run import post_run_task, resolve_content_path, write_file
+
+    run_id = "aabbccdd-0000-0000-0000-000000000e03"
+    _indexed_run_dir(tmp_path, run_id, "INITIALIZING")
+
+    def start_run_sh(run_id: str) -> Any:
+        write_file(run_id, "state", State.QUEUED)
+        resolve_content_path(run_id, "pid").write_text("4242", encoding="utf-8")
+        # run.sh writes RUNNING a moment after run.pid
+        asyncio.get_running_loop().call_later(0.1, write_file, run_id, "state", State.RUNNING)
+        process = MagicMock()
+        process.poll.return_value = None
+        return process
+
+    mocker.patch("sapporo.run.download_wf_attachment", new=AsyncMock())
+    mocker.patch("sapporo.run.fork_run", side_effect=start_run_sh)
+
+    await post_run_task(run_id, make_run_request_form())
+
+    assert _indexed_state(run_id) == State.RUNNING
+
+
+@pytest.mark.asyncio
+async def test_post_run_task_indexes_queued_when_run_sh_leaves_queued(mocker: "MockerFixture", tmp_path: Path) -> None:
+    _setup_config(mocker, tmp_path)
+    from sapporo.run import post_run_task, resolve_content_path, write_file
+
+    run_id = "aabbccdd-0000-0000-0000-000000000e04"
+    _indexed_run_dir(tmp_path, run_id, "INITIALIZING")
+
+    def start_run_sh(run_id: str) -> Any:
+        write_file(run_id, "state", State.QUEUED)
+        resolve_content_path(run_id, "pid").write_text("4242", encoding="utf-8")
+        process = MagicMock()
+        process.poll.return_value = None
+        return process
+
+    mocker.patch("sapporo.run.RUN_STATE_WAIT_SECONDS", 0.15)
+    mocker.patch("sapporo.run.download_wf_attachment", new=AsyncMock())
+    mocker.patch("sapporo.run.fork_run", side_effect=start_run_sh)
+    started = time.monotonic()
+
+    await post_run_task(run_id, make_run_request_form())
+
+    assert time.monotonic() - started < 2
+    assert _indexed_state(run_id) == State.QUEUED
+
+
+@pytest.mark.asyncio
+async def test_post_run_task_failure_indexes_system_error(mocker: "MockerFixture", tmp_path: Path) -> None:
+    _setup_config(mocker, tmp_path)
+    from sapporo.run import post_run_task
+
+    run_id = "aabbccdd-0000-0000-0000-000000000e05"
+    _indexed_run_dir(tmp_path, run_id, "INITIALIZING")
+    mocker.patch(
+        "sapporo.run.download_wf_attachment", new_callable=AsyncMock, side_effect=RuntimeError("download failed")
+    )
+
+    await post_run_task(run_id, make_run_request_form())
+
+    assert _indexed_state(run_id) == State.SYSTEM_ERROR
+
+
+@pytest.mark.asyncio
+async def test_post_run_task_canceled_before_run_sh_indexes_canceled(mocker: "MockerFixture", tmp_path: Path) -> None:
+    _setup_config(mocker, tmp_path)
+    from sapporo.run import post_run_task
+
+    run_id = "aabbccdd-0000-0000-0000-000000000e06"
+    _indexed_run_dir(tmp_path, run_id, "CANCELING")
+    mocker.patch("sapporo.run.download_wf_attachment", new=AsyncMock())
+    mock_popen = mocker.patch("sapporo.run.Popen")
+
+    await post_run_task(run_id, make_run_request_form())
+
+    mock_popen.assert_not_called()
+    assert _indexed_state(run_id) == State.CANCELED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_code", [None, 0])
+async def test_wait_for_run_sh_state_returns_when_state_changed_or_run_sh_exited(
+    mocker: "MockerFixture", tmp_path: Path, exit_code: int | None
+) -> None:
+    _setup_config(mocker, tmp_path)
+    from sapporo.run import _wait_for_run_sh_state
+
+    run_id = "aabbccdd-0000-0000-0000-000000000e07"
+    # run.sh that is alive has written RUNNING; run.sh that exited left QUEUED
+    create_run_dir(tmp_path, run_id, state="RUNNING" if exit_code is None else "QUEUED")
+    process = MagicMock()
+    process.poll.return_value = exit_code
+    mocker.patch("sapporo.run.RUN_STATE_WAIT_SECONDS", 30)
+    started = time.monotonic()
+
+    await _wait_for_run_sh_state(run_id, process)
+
+    assert time.monotonic() - started < 2
+
+
+@pytest.mark.parametrize("state", ["INITIALIZING", "QUEUED", "RUNNING"])
+def test_cancel_run_task_indexes_canceling(mocker: "MockerFixture", tmp_path: Path, state: str) -> None:
+    _setup_config(mocker, tmp_path)
+    from sapporo.run import cancel_run_task
+
+    run_id = "aabbccdd-0000-0000-0000-000000000e08"
+    _indexed_run_dir(tmp_path, run_id, state)
+
+    cancel_run_task(run_id)
+
+    assert _indexed_state(run_id) == State.CANCELING
+
+
+def test_cancel_run_task_of_finished_run_does_not_touch_the_index(mocker: "MockerFixture", tmp_path: Path) -> None:
+    _setup_config(mocker, tmp_path)
+    from sapporo.run import cancel_run_task
+
+    run_id = "aabbccdd-0000-0000-0000-000000000e09"
+    _indexed_run_dir(tmp_path, run_id, "COMPLETE")
+    sync = mocker.patch("sapporo.run._sync_run_db")
+
+    cancel_run_task(run_id)
+
+    sync.assert_not_called()
+
+
+def test_cancel_run_task_succeeds_when_the_index_fails(mocker: "MockerFixture", tmp_path: Path) -> None:
+    _setup_config(mocker, tmp_path)
+    from sapporo.run import cancel_run_task, read_state
+
+    run_id = "aabbccdd-0000-0000-0000-000000000e10"
+    _indexed_run_dir(tmp_path, run_id, "INITIALIZING")
+    mocker.patch("sapporo.database.sync_run_db", side_effect=RuntimeError("index is broken"))
+
+    cancel_run_task(run_id)
+
+    assert read_state(run_id) == State.CANCELING
+
+
+def test_reconcile_runs_indexes_system_error(mocker: "MockerFixture", tmp_path: Path) -> None:
+    _setup_config(mocker, tmp_path)
+    from sapporo.run import reconcile_runs
+
+    run_id = "aabbccdd-0000-0000-0000-000000000e11"
+    _indexed_run_dir(tmp_path, run_id, "RUNNING")
+
+    reconcile_runs()
+
+    assert _indexed_state(run_id) == State.SYSTEM_ERROR

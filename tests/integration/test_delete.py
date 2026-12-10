@@ -49,7 +49,7 @@ class TestDeleteCompletedRun:
         assert state == "DELETED"
 
         log = get_run_log(sapporo_client, run_id)
-        assert log["request"] is None
+        assert "request" not in log
 
 
 class TestDeleteRunningRun:

@@ -1,10 +1,10 @@
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import UploadFile
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_serializer
 
-from sapporo.config import GA4GH_WES_SPEC, SAPPORO_WES_SPEC_VERSION
+from sapporo.config import GA4GH_WES_SPEC, GA4GH_WES_SPEC_VERSION, SAPPORO_WES_SPEC_VERSION
 
 _EXT = f"**sapporo-wes-{SAPPORO_WES_SPEC_VERSION} extension:**"
 
@@ -28,8 +28,34 @@ class FileObject(BaseModel):
     )
 
 
+class OutputObject(BaseModel):
+    class_: Literal["File"] = Field(
+        "File",
+        alias="class",
+        description="Type of the output. Always `File`.",
+    )
+    location: str = Field(
+        ...,
+        description="URL to download the file from.",
+    )
+    basename: str = Field(
+        ...,
+        description="File name without its directory.",
+    )
+
+    model_config = ConfigDict(
+        populate_by_name=True,
+        json_schema_extra={
+            "description": f"{_EXT} An output file of a run, with the field names of a CWL File object.",
+        },
+    )
+
+
 class OutputsListResponse(BaseModel):
-    outputs: list[FileObject]
+    outputs: dict[str, OutputObject] = Field(
+        ...,
+        description="The output files of the run. Each key is the path of a file relative to the outputs directory.",
+    )
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -195,6 +221,10 @@ class DefaultWorkflowEngineParameter(BaseModel):
         None,
         description=GA4GH_WES_SCHEMAS["DefaultWorkflowEngineParameter"]["properties"]["default_value"]["description"],
     )
+    workflow_engine: str | None = Field(
+        None,
+        description=f"{_EXT} The workflow engine that this parameter belongs to.",
+    )
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -222,12 +252,16 @@ class ServiceInfo(Service):
         ...,
         description="Supported workflow engines and their versions.",
     )
-    default_workflow_engine_parameters: dict[str, list[DefaultWorkflowEngineParameter]] = Field(
+    default_workflow_engine_parameters: list[DefaultWorkflowEngineParameter] = Field(
         ...,
         description=GA4GH_WES_SCHEMAS["ServiceInfo"]["allOf"][1]["properties"]["default_workflow_engine_parameters"][
             "description"
         ]
-        + f"\n\n{_EXT} Changed from a flat list to a dict keyed by workflow engine name.",
+        + f"\n\n{_EXT} Each item names its workflow engine in `workflow_engine`.",
+    )
+    default_workflow_engines: dict[str, str] = Field(
+        default_factory=dict,
+        description=f"{_EXT} For each workflow type, the workflow engine that runs a request without `workflow_engine`.",
     )
     system_state_counts: dict[str, int] = Field(
         ...,
@@ -249,14 +283,17 @@ class ServiceInfo(Service):
             "example": {
                 "id": "org.sapporo.service",
                 "name": "Sapporo WES",
-                "type": {"group": "org.ga4gh", "artifact": "wes", "version": "1.1.0"},
+                "type": {"group": "org.ga4gh", "artifact": "wes", "version": GA4GH_WES_SPEC_VERSION},
                 "organization": {"name": "Sapporo Project", "url": "https://github.com/sapporo-wes"},
                 "version": SAPPORO_WES_SPEC_VERSION,
                 "workflow_type_versions": {"CWL": {"workflow_type_version": ["v1.0", "v1.1", "v1.2"]}},
-                "supported_wes_versions": ["1.0.0", "1.1.0"],
+                "supported_wes_versions": [GA4GH_WES_SPEC_VERSION, f"sapporo-wes-{SAPPORO_WES_SPEC_VERSION}"],
                 "supported_filesystem_protocols": ["http", "https", "file"],
                 "workflow_engine_versions": {"cwltool": {"workflow_engine_version": ["3.1"]}},
-                "default_workflow_engine_parameters": {},
+                "default_workflow_engine_parameters": [
+                    {"name": "--cores", "type": "int", "default_value": "1", "workflow_engine": "snakemake"}
+                ],
+                "default_workflow_engines": {"CWL": "cwltool"},
                 "system_state_counts": {"COMPLETE": 10, "RUNNING": 2, "QUEUED": 0},
                 "auth_instructions_url": "https://github.com/sapporo-wes/sapporo-service#authentication",
                 "tags": {},
@@ -325,8 +362,8 @@ class RunListResponse(BaseModel):
         None,
         description=GA4GH_WES_SCHEMAS["RunListResponse"]["properties"]["runs"]["description"],
     )
-    next_page_token: str | None = Field(
-        None,
+    next_page_token: str = Field(
+        "",
         description=GA4GH_WES_SCHEMAS["RunListResponse"]["properties"]["next_page_token"]["description"],
     )
     total_runs: int | None = Field(
@@ -347,7 +384,7 @@ class RunListResponse(BaseModel):
                         "tags": {"project": "example"},
                     }
                 ],
-                "next_page_token": None,
+                "next_page_token": "",
                 "total_runs": 1,
             },
         }
@@ -428,9 +465,10 @@ class RunRequestJson(BaseModel):
         None,
         description="A key-value map of arbitrary metadata tags for the run.",
     )
-    workflow_engine: str = Field(
-        ...,
-        description=GA4GH_WES_SCHEMAS["RunRequest"]["properties"]["workflow_engine"]["description"],
+    workflow_engine: str | None = Field(
+        None,
+        description=GA4GH_WES_SCHEMAS["RunRequest"]["properties"]["workflow_engine"]["description"]
+        + f"\n\n{_EXT} If omitted, the service uses `default_workflow_engines` of the service info.",
     )
     workflow_engine_version: str | None = Field(
         None,
@@ -560,10 +598,10 @@ class RunLog(BaseModel):
         None,
         description=GA4GH_WES_SCHEMAS["RunLog"]["properties"]["task_logs"]["description"],
     )
-    outputs: list[FileObject] | None = Field(
+    outputs: dict[str, OutputObject] | None = Field(
         None,
         description=GA4GH_WES_SCHEMAS["RunLog"]["properties"]["outputs"]["description"]
-        + f"\n\n{_EXT} Changed from a free-form object to a list of FileObject with downloadable URLs.",
+        + f"\n\n{_EXT} Each key is the path of an output file relative to the outputs directory.",
     )
 
 
@@ -572,8 +610,8 @@ class TaskListResponse(BaseModel):
         None,
         description=GA4GH_WES_SCHEMAS["TaskListResponse"]["properties"]["task_logs"]["description"],
     )
-    next_page_token: str | None = Field(
-        None,
+    next_page_token: str = Field(
+        "",
         description=GA4GH_WES_SCHEMAS["TaskListResponse"]["properties"]["next_page_token"]["description"],
     )
 

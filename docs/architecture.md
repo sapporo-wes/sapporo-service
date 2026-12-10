@@ -103,7 +103,7 @@ For a complete example, see the [StreamFlow addition PR](https://github.com/sapp
 
 ## Run Directory
 
-Each workflow execution is stored on the filesystem at `{run_dir}/{run_id[:2]}/{run_id}/`. The run directory is the **single source of truth** for all run data.
+Each workflow execution is stored on the filesystem at `{run_dir}/{run_id[:2]}/{run_id}/`. The run directory is the single source of truth for all run data.
 
 ### Directory Structure
 
@@ -148,10 +148,10 @@ runs/
 | `exe/` | Execution directory (working directory for the workflow engine) |
 | `exe/workflow_params.json` | Workflow parameters |
 | `outputs/` | Output files produced by the workflow |
-| `outputs.json` | JSON listing of output files |
+| `outputs.json` | JSON array of the output files. Each item has `file_name` (the path relative to `outputs/`) and `file_url` |
 | `cmd.txt` | The `docker run` command that was executed |
 | `stdout.log` / `stderr.log` | Workflow engine stdout/stderr |
-| `start_time.txt` / `end_time.txt` | ISO 8601 timestamps |
+| `start_time.txt` / `end_time.txt` | Timestamps in UTC, for example `2024-01-15T10:30:00Z`. sapporo reads a value without a UTC offset as UTC, because a `run.sh` can write the output of `date -u` without an offset |
 | `exit_code.txt` | Process exit code |
 | `run.pid` | PID of the `run.sh` process, written by `run.sh` after it has set its signal handlers. A value of 1 or less is ignored |
 | `runtime_info.json` | Runtime metadata |
@@ -169,7 +169,7 @@ The `run.sh` that the administrator deploys decides what the engine container ca
 
 The bundled `run_<engine>()` functions for cwltool, nextflow, toil, cromwell, ep3 and streamflow also pass the Docker socket to the engine container, so a workflow on one of these engines has the same access to the host as the sapporo service itself. Through the socket, such a workflow can start a container that mounts the whole run directory or any other host path. The snakemake function does not pass the socket, so a snakemake workflow reaches only `exe/` and `outputs/` of its own run.
 
-sapporo reads a control file only when it is a regular file. The files in the table above are opened with `O_NOFOLLOW`, and a symlink, a FIFO or a directory in their place is logged and treated as missing. A symlinked `state.txt` is reported as `UNKNOWN`, and a symlinked `stdout.log` is returned as `null` in `GET /runs/{run_id}` and left out of the RO-Crate. When sapporo or the bundled `run.sh` writes a control file, it replaces a symlink by a regular file instead of writing through it. Files under `outputs/` and `exe/` follow a different rule: a symlink is accepted when its target lies inside the run directory (see [Output File Download](configuration.md#output-file-download)).
+sapporo reads a control file only when it is a regular file. The files in the table above are opened with `O_NOFOLLOW`, and a symlink, a FIFO or a directory in their place is logged and treated as missing. A symlinked `state.txt` is reported as `UNKNOWN`, and a symlinked `stdout.log` is left out of `GET /runs/{run_id}` and of the RO-Crate. When sapporo or the bundled `run.sh` writes a control file, it replaces a symlink by a regular file instead of writing through it. Files under `outputs/` and `exe/` follow a different rule: a symlink is accepted when its target lies inside the run directory (see [Output File Download](configuration.md#output-file-download)).
 
 A workflow that reaches the control files, through the Docker socket or through a custom `run.sh` that mounts them, can write `state.txt` and the other control files. sapporo believes their content, so the workflow can change what sapporo reports for that run.
 
@@ -195,9 +195,19 @@ A run whose files cannot be processed (for example a `system_logs.json` that is 
 
 ## SQLite Index
 
-The SQLite database (`sapporo.db`) is an **index**, not a data store. A background asyncio task syncs it with the run directories at a configurable interval (default: 30 minutes), and it can be deleted at any time without data loss. `GET /runs` uses it to filter, sort and paginate; with the default `latest=true` the state of each listed run is then read from its run directory, and with `latest=false` the indexed snapshot is returned as is. `system_state_counts` in `GET /service-info` is also counted from the index. Individual run queries (`GET /runs/{run_id}`) always read from the filesystem.
+The SQLite database (`sapporo.db`) is an index of the run directories, not a data store. You can delete it at any time: sapporo builds it again from the run directories at startup. Only the sapporo process writes the index. A custom `run.sh` writes `state.txt` and never reads or writes `sapporo.db`, so the job that writes `state.txt` can run on another host.
 
-Each sync adds runs that are new on disk, removes rows whose run directory is gone, and refreshes rows that are not in a terminal state or whose `state.txt` differs from the index. `POST /runs` and `DELETE /runs/{run_id}` update the index immediately; the periodic sync covers the state changes that `run.sh` makes.
+`GET /runs` filters, sorts and paginates on the index, and returns the indexed values. `system_state_counts` in `GET /service-info` is counted from the index. With `latest=true`, `GET /runs` selects the runs on the index and then reads each listed run from its run directory. `GET /runs/{run_id}` and `GET /runs/{run_id}/status` always read the run directory.
+
+sapporo does not scan the run directories for a request. It updates the index row of one run when it learns the state of that run:
+
+- When sapporo itself writes `state.txt`: on `POST /runs`, on a cancel request, on a failure before `run.sh` starts, on reconciliation and on deletion
+- Shortly after sapporo starts `run.sh`, and when the `run.sh` process exits
+- When `GET /runs/{run_id}`, `GET /runs/{run_id}/status` or `GET /runs?latest=true` reads a state from the run directory that differs from the index
+
+A state that `run.sh` writes while it runs reaches the index at the next of these events. With the bundled `run.sh`, `RUNNING` reaches the index right after the start. The final state reaches the index when `run.sh` exits, which is after RO-Crate generation, or earlier if a client reads the run by its ID. If a job on another host writes `state.txt`, the index can show `QUEUED` for a run that is already `RUNNING`, until a client reads the run by its ID or the periodic sync runs.
+
+A background task also syncs the index with all run directories at the snapshot interval (`--snapshot-interval`, default: 30 minutes). Each sync adds runs that are new on disk, removes rows whose run directory is gone, and refreshes rows that are not in a terminal state or whose `state.txt` differs from the index.
 
 A deleted run keeps `state.txt`, `start_time.txt`, `end_time.txt` and `username.txt`, so it stays in the index as `DELETED`: it appears in `GET /runs`, in `GET /runs?state=DELETED`, and in `system_state_counts`, and its owner can still read its status. Automatic cleanup (`--run-remove-older-than-days`) does not pick up runs that are already `DELETED`.
 

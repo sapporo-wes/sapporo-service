@@ -87,6 +87,40 @@ def _clean_sapporo_env() -> Generator[None, None, None]:
 
 
 @pytest.fixture(autouse=True)
+def _default_run_dir_in_tmp(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run every test in an empty directory, so that the default run directory is never the one of the checkout.
+
+    The default of --run-dir is ./runs. Code that reaches the run index without a mocked config,
+    for example in a thread that outlives its test, would otherwise write to the developer's runs.
+    """
+    monkeypatch.chdir(tmp_path_factory.mktemp("cwd"))
+
+
+class InlineThread:
+    """Stand-in for threading.Thread that runs its target in start()."""
+
+    def __init__(self, target: Any, args: tuple[Any, ...] = (), daemon: bool | None = None) -> None:
+        self._target = target
+        self._args = args
+        self.daemon = daemon
+
+    def start(self) -> None:
+        self._target(*self._args)
+
+
+@pytest.fixture(autouse=True)
+def _run_sh_reaper_runs_inline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make fork_run wait for run.sh in the calling thread.
+
+    The reaper thread writes the run index after run.sh exits. With a mocked Popen it would do so
+    at an arbitrary moment, possibly after the test has restored the real config.
+    """
+    import sapporo.run
+
+    monkeypatch.setattr(sapporo.run, "Thread", InlineThread)
+
+
+@pytest.fixture(autouse=True)
 def _clear_all_caches() -> Generator[None, None, None]:
     _do_clear_caches()
 
@@ -180,6 +214,42 @@ def create_test_client(
     from sapporo.app import create_app
 
     return TestClient(create_app())
+
+
+# === GA4GH WES schema validation ===
+
+_WES_SPEC_URI = "urn:ga4gh:wes"
+# The WES schema of ServiceInfo refers to this URL. The file is kept in tests/resources, so no test needs the network.
+_SERVICE_INFO_SPEC_URI = "https://raw.githubusercontent.com/ga4gh-discovery/ga4gh-service-info/v1.0.0/service-info.yaml"
+_SERVICE_INFO_SPEC_PATH = Path(__file__).parent.parent.joinpath("resources", "ga4gh-service-info-1.0.0.yaml")
+
+
+def wes_schema_errors(schema_name: str, instance: Any) -> list[str]:
+    """Validate a response body against a schema of the bundled GA4GH WES specification.
+
+    Return one message for each violation, with the path of the value in front. An empty list means
+    that the body conforms. A null is a violation unless the schema allows it, as in a strict client.
+    """
+    import yaml
+    from jsonschema import Draft4Validator
+    from referencing import Registry
+    from referencing.jsonschema import DRAFT4
+
+    from sapporo.config import GA4GH_WES_SPEC
+
+    service_info_spec = yaml.safe_load(_SERVICE_INFO_SPEC_PATH.read_text(encoding="utf-8"))
+    registry = Registry().with_resources(
+        [
+            (_WES_SPEC_URI, DRAFT4.create_resource(GA4GH_WES_SPEC)),
+            (_SERVICE_INFO_SPEC_URI, DRAFT4.create_resource(service_info_spec)),
+        ]
+    )
+    validator = Draft4Validator({"$ref": f"{_WES_SPEC_URI}#/components/schemas/{schema_name}"}, registry=registry)
+
+    return sorted(
+        f"{'/'.join(str(part) for part in error.absolute_path)}: {error.message}"
+        for error in validator.iter_errors(instance)
+    )
 
 
 # === Run directory helper ===
