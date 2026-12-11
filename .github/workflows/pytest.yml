@@ -40,6 +40,29 @@ jobs:
       - name: Run pytest
         run: uv run pytest -v --tb=short
 
+  unit-test-lowest-deps:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7.0.1
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v10.3.3
+        with:
+          python-version: "3.11"
+
+      # Only the runtime dependencies are pinned. The test tools and the transitive dependencies stay free.
+      - name: Pin Runtime Dependencies to Lower Bounds
+        run: uv pip compile pyproject.toml --resolution lowest-direct --no-deps --output-file lowest-direct.txt
+
+      - name: Install Dependencies
+        run: |
+          uv venv
+          uv pip install --editable ".[tests]" --constraint lowest-direct.txt
+
+      - name: Run pytest
+        run: uv run --no-sync pytest -v --tb=short
+
   mutation-test:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04

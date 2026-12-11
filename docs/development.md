@@ -175,12 +175,14 @@ GitHub Actions runs the following workflows (`.github/workflows/`):
 | Workflow | Trigger | What it runs |
 |---|---|---|
 | `lint` | push to `main`, pull requests | ruff check, ruff format check, mypy on Python 3.11 to 3.14 |
-| `pytest` | push to `main`, pull requests | unit tests on Python 3.11 to 3.14; mutation tests on manual dispatch |
+| `pytest` | push to `main`, pull requests | unit tests on Python 3.11 to 3.14; unit tests with the lower bounds of the runtime dependencies on Python 3.11; mutation tests on manual dispatch |
 | `latest-deps` | weekly, manual dispatch | `uv lock --upgrade`, then ruff, mypy and pytest against the newest versions allowed by `pyproject.toml` |
 | `docs` | push to `main` | mkdocs build and deploy to GitHub Pages |
 | `release` | tag push | PyPI publish, Docker image push, GitHub Release |
 
 `lint` and `pytest` install from `uv.lock` (`uv sync --locked`), so they test the same versions that the Docker image gets. `latest-deps` ignores the lock, so it catches an upstream change (for example a removed import) before it reaches `pip install sapporo` users. To update `uv.lock`, run `uv lock --upgrade` and open a pull request.
+
+The `unit-test-lowest-deps` job of `pytest` also ignores the lock. It pins each runtime dependency of `pyproject.toml` to its lower bound and runs the unit tests, so the lower bounds are versions that sapporo works with. The job does not pin the test tools or the transitive dependencies. If you use an API that a lower bound does not have, this job fails. Then raise the lower bound in `pyproject.toml` to the first version that has the API, and run `uv lock`.
 
 ## Release Process
 
