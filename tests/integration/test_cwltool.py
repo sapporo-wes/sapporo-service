@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -44,6 +45,54 @@ class TestCwltoolHelloWorkflow:
         assert log["run_log"]["exit_code"] == 0
         assert log["outputs"] is not None
         assert len(log["outputs"]) > 0
+
+    def test_run_log_urls_return_the_logs_of_a_complete_run(self, sapporo_client: httpx.Client) -> None:
+        """run_log.stdout and run_log.stderr are URLs, and each URL returns the log as plain text."""
+        run_id = submit_workflow(
+            sapporo_client,
+            wf_type="CWL",
+            wf_type_version="v1.2",
+            wf_engine="cwltool",
+            wf_url="hello.cwl",
+            params_file=CWL_DIR / "hello_params.json",
+            attachments=[
+                CWL_DIR / "hello.cwl",
+                CWL_DIR / "input.txt",
+            ],
+        )
+        assert wait_for_completion(sapporo_client, run_id) == "COMPLETE"
+
+        run_log = get_run_log(sapporo_client, run_id)["run_log"]
+        logs = {}
+        for name in ("stdout", "stderr"):
+            path = urlsplit(run_log[name]).path
+            assert path.endswith(f"/runs/{run_id}/logs/{name}")
+            res = sapporo_client.get(path)
+            assert res.status_code == 200
+            assert res.headers["content-type"] == "text/plain; charset=utf-8"
+            assert res.headers["content-length"] == str(len(res.content))
+            logs[name] = res.text
+
+        assert "Final process status is success" in logs["stderr"]
+        assert logs["stdout"] != logs["stderr"]
+
+    def test_run_log_stderr_url_returns_the_error_of_a_failed_run(self, sapporo_client: httpx.Client) -> None:
+        run_id = submit_workflow(
+            sapporo_client,
+            wf_type="CWL",
+            wf_type_version="v1.2",
+            wf_engine="cwltool",
+            wf_url="fail.cwl",
+            params_file=CWL_DIR / "sleep_params.json",
+            attachments=[CWL_DIR / "fail.cwl"],
+        )
+        assert wait_for_completion(sapporo_client, run_id) == "EXECUTOR_ERROR"
+
+        run_log = get_run_log(sapporo_client, run_id)["run_log"]
+        res = sapporo_client.get(urlsplit(run_log["stderr"]).path)
+
+        assert res.status_code == 200
+        assert "permanentFail" in res.text
 
 
 class TestCwltoolTrimmingAndQcWorkflow:

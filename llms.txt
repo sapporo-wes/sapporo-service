@@ -18,5 +18,5 @@
 
 ## API
 
-- [OpenAPI spec (YAML)](openapi/sapporo-wes-spec-2.1.0.yml)
+- [OpenAPI spec (YAML)](openapi/sapporo-wes-spec-2.2.0.yml)
 - Interactive docs available at `http://localhost:1122/docs` when the service is running

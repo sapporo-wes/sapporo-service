@@ -2,9 +2,9 @@
 
 LLM agent reference for running bioinformatics workflows via Sapporo WES using `curl`.
 
-For the full request/response schema, see [`openapi/sapporo-wes-spec-2.1.0.yml`](../openapi/sapporo-wes-spec-2.1.0.yml) or the interactive docs at `$SAPPORO_ENDPOINT/docs`.
+For the full request/response schema, see [`openapi/sapporo-wes-spec-2.2.0.yml`](../openapi/sapporo-wes-spec-2.2.0.yml) or the interactive docs at `$SAPPORO_ENDPOINT/docs`.
 
-> **Tight on context?** Use [`docs/agent-quick-ref.md`](agent-quick-ref.md) — the essential 4 commands in ~40 lines.
+> If your context is small, use [`docs/agent-quick-ref.md`](agent-quick-ref.md). It has the 4 essential commands in about 40 lines.
 
 ## Prerequisites
 
@@ -26,12 +26,12 @@ docker compose up -d
 
 ## Phase 1: Submit a workflow
 
-`POST /runs` accepts `application/json` (remote files) or `multipart/form-data` (local file upload). For the full list of fields and types, see the OpenAPI spec. The four required fields are `workflow_type`, `workflow_type_version`, `workflow_url`, and `workflow_engine`.
+`POST /runs` accepts `application/json` (remote files) or `multipart/form-data` (local file upload). For the full list of fields and types, see the OpenAPI spec. The required fields are `workflow_type`, `workflow_type_version` and `workflow_url`. `workflow_engine` is optional if the server has a default engine for the workflow type (`default_workflow_engines` in `GET /service-info`).
 
-To find what engines and types your server supports:
+To find the engines and types that your server supports:
 
 ```bash
-curl -s $SAPPORO_ENDPOINT/service-info | jq '{engines: .workflow_engine_versions, types: .workflow_type_versions}'
+curl -s $SAPPORO_ENDPOINT/service-info | jq '{engines: .workflow_engine_versions, types: .workflow_type_versions, default_engines: .default_workflow_engines}'
 ```
 
 Submit via JSON:
@@ -70,8 +70,8 @@ curl -s $SAPPORO_ENDPOINT/runs/$RUN_ID/status | jq -r .state
 ### State machine
 
 ```
-QUEUED → INITIALIZING → RUNNING → COMPLETE
-                               ↘ EXECUTOR_ERROR   (workflow engine failed — check stderr)
+INITIALIZING → QUEUED → RUNNING → COMPLETE
+                               ↘ EXECUTOR_ERROR   (the workflow engine failed; check stderr)
                                ↘ SYSTEM_ERROR     (infrastructure failure)
                                ↘ CANCELED
 ```
@@ -91,7 +91,7 @@ done
 
 ## Phase 3: Retrieve outputs
 
-List output files (each entry has `file_name` and `file_url`):
+List the output files. `outputs` is an object: each key is the path of a file, and `location` of each value is the download URL:
 
 ```bash
 curl -s $SAPPORO_ENDPOINT/runs/$RUN_ID/outputs | jq .outputs
@@ -117,16 +117,19 @@ curl -s $SAPPORO_ENDPOINT/runs/$RUN_ID/ro-crate | jq .
 
 ## Error handling
 
-On `EXECUTOR_ERROR` or `SYSTEM_ERROR`, check the run log:
+On `EXECUTOR_ERROR` or `SYSTEM_ERROR`, check the exit code and the standard error of the workflow engine:
 
 ```bash
-curl -s $SAPPORO_ENDPOINT/runs/$RUN_ID | jq '{exit_code: .run_log.exit_code, stderr: .run_log.stderr}'
+curl -s $SAPPORO_ENDPOINT/runs/$RUN_ID | jq .run_log.exit_code
+curl -s $SAPPORO_ENDPOINT/runs/$RUN_ID/logs/stderr
 ```
+
+`run_log.stdout` and `run_log.stderr` of `GET /runs/{run_id}` are the URLs of the logs, not their content.
 
 API errors (4xx/5xx) return `{"msg": "...", "status_code": N}`. Common ones:
 
-- `400 Invalid workflow_url: ... only registered workflows can be executed ...` — check `GET /executable-workflows`
-- `404 Run ID <run_id> not found.` — invalid `run_id`
+- `400 Invalid workflow_url: ... only registered workflows can be executed ...`: the server runs only registered workflows. Check `GET /executable-workflows`
+- `404 Run ID <run_id> not found.`: the `run_id` does not exist
 
 ## End-to-end example: CWL trimming + QC
 
@@ -138,7 +141,7 @@ RUN_ID=$(curl -s -X POST $SAPPORO_ENDPOINT/runs \
   -H "Content-Type: application/json" \
   -d '{
     "workflow_type": "CWL",
-    "workflow_type_version": "v1.0",
+    "workflow_type_version": "v1.2",
     "workflow_url": "https://raw.githubusercontent.com/sapporo-wes/sapporo-service/main/tests/resources/cwl/trimming_and_qc_remote.cwl",
     "workflow_engine": "cwltool",
     "workflow_params": {
@@ -185,6 +188,6 @@ curl -s -H "Authorization: Bearer $TOKEN" $SAPPORO_ENDPOINT/runs | jq .
 ## References
 
 - OpenAPI spec (interactive): `$SAPPORO_ENDPOINT/docs`
-- OpenAPI YAML: [`openapi/sapporo-wes-spec-2.1.0.yml`](../openapi/sapporo-wes-spec-2.1.0.yml)
+- OpenAPI YAML: [`openapi/sapporo-wes-spec-2.2.0.yml`](../openapi/sapporo-wes-spec-2.2.0.yml)
 - WES compatibility: [`docs/wes-compatibility.md`](wes-compatibility.md)
 - Configuration: [`docs/configuration.md`](configuration.md)

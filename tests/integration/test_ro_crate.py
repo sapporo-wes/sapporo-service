@@ -28,6 +28,10 @@ WDL_DIR = RESOURCES_DIR / "wdl"
 NF_DIR = RESOURCES_DIR / "nextflow"
 SMK_DIR = RESOURCES_DIR / "snakemake"
 
+# roc-validator resolves an identifier without a version to its newest Workflow Run Crate profile.
+WRROC_PROFILE = "workflow-run-crate-0.5"
+PROCESS_RUN_CRATE_PROFILE = "process-run-crate-0.5"
+
 _ENGINE_CONFIGS: list[dict[str, Any]] = [
     {
         "id": "cwltool",
@@ -223,7 +227,7 @@ class TestRoCrateForCompleteRun:
 
         settings_obj = ValidationSettings(
             rocrate_uri=str(actual_crate_dir),
-            profile_identifier="workflow-run-crate",
+            profile_identifier=WRROC_PROFILE,
             requirement_severity=Severity.REQUIRED,
         )
         result = validate(settings_obj)
@@ -302,7 +306,7 @@ class TestRoCrateForFailedRun:
 
         settings_obj = ValidationSettings(
             rocrate_uri=str(actual_crate_dir),
-            profile_identifier="workflow-run-crate",
+            profile_identifier=WRROC_PROFILE,
             requirement_severity=Severity.REQUIRED,
         )
         result = validate(settings_obj)
@@ -435,7 +439,7 @@ class TestRoCrateMultiEngine:
 
         settings_obj = ValidationSettings(
             rocrate_uri=str(actual_crate_dir),
-            profile_identifier="workflow-run-crate",
+            profile_identifier=WRROC_PROFILE,
             requirement_severity=Severity.REQUIRED,
         )
         result = validate(settings_obj)
@@ -476,6 +480,53 @@ class TestRoCrateGenerationFailure:
         assert action["actionStatus"] == "http://schema.org/FailedActionStatus"
         assert action["exitCode"] == 1
         assert "error" in action
+
+        # The workflow is not a file of the crate, so the crate is a Process Run Crate without a main workflow
+        root = next(e for e in ro_crate["@graph"] if e["@id"] == "./")
+        assert "mainEntity" not in root
+        assert root["conformsTo"] == {"@id": "https://w3id.org/ro/wfrun/process/0.5"}
+        assert action["instrument"] == {"@id": "#nonexistent.cwl"}
+
+    @pytest.mark.slow
+    def test_roc_validator_required_pass_nonexistent_wf_url(self, sapporo_client: httpx.Client, tmp_path: Path) -> None:
+        """REQUIRED checks of Process Run Crate pass for a run whose workflow file was not attached."""
+        from rocrate_validator.models import Severity, ValidationSettings
+        from rocrate_validator.services import validate
+
+        run_id = submit_workflow(
+            sapporo_client,
+            wf_type="CWL",
+            wf_type_version="v1.2",
+            wf_engine="cwltool",
+            wf_url="nonexistent.cwl",
+            params_file=CWL_DIR / "hello_params.json",
+            attachments=[CWL_DIR / "input.txt"],
+        )
+
+        state = wait_for_completion(sapporo_client, run_id)
+        assert state == "EXECUTOR_ERROR"
+
+        _get_ro_crate_or_error(sapporo_client, run_id, timeout=60)
+
+        res = sapporo_client.get(f"/runs/{run_id}/ro-crate", params={"download": "true"})
+        res.raise_for_status()
+        crate_dir = tmp_path / "crate"
+        crate_dir.mkdir()
+        with zipfile.ZipFile(io.BytesIO(res.content)) as zf:
+            zf.extractall(crate_dir)
+
+        metadata_files = list(crate_dir.rglob("ro-crate-metadata.json"))
+        assert len(metadata_files) == 1
+
+        result = validate(
+            ValidationSettings(
+                rocrate_uri=str(metadata_files[0].parent),
+                profile_identifier=PROCESS_RUN_CRATE_PROFILE,
+                requirement_severity=Severity.REQUIRED,
+            )
+        )
+
+        assert result.passed(), f"REQUIRED violations: {[i.message for i in result.get_issues()]}"
 
 
 class TestRoCrateTrimmingAndQc:
@@ -538,7 +589,7 @@ class TestRoCrateTrimmingAndQc:
 
         settings_obj = ValidationSettings(
             rocrate_uri=str(actual_crate_dir),
-            profile_identifier="workflow-run-crate",
+            profile_identifier=WRROC_PROFILE,
             requirement_severity=Severity.REQUIRED,
         )
         result = validate(settings_obj)

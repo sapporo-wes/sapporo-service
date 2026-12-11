@@ -456,3 +456,14 @@ def test_run_sh_mounts_only_exe_outputs_and_run_tmp_into_the_engine_container(
     if engine == "nextflow":
         assert f"NXF_HOME={exe}/nxf_home " in cmd
     assert tmp.is_dir()
+
+
+def test_run_sh_writes_end_time_in_utc_with_z(run_sh: Callable[..., RunSh]) -> None:
+    import re
+
+    run = run_sh("fake_ok")
+
+    assert run.wait() == 0
+    end_time = _read(run.run_dir, "end_time")
+    assert end_time is not None
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", end_time)

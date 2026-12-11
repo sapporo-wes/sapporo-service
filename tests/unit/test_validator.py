@@ -53,7 +53,7 @@ def _make_service_info(
             "cwltool": WorkflowEngineVersion(workflow_engine_version=["3.1"]),
             "nextflow": WorkflowEngineVersion(workflow_engine_version=["22.04"]),
         },
-        default_workflow_engine_parameters={},
+        default_workflow_engine_parameters=[],
         system_state_counts={},
         auth_instructions_url="https://example.com/auth",
         tags={},
@@ -808,3 +808,139 @@ def test_validate_run_request_wrong_shape_returns_400(field: str, value: str) ->
         validate_run_request(**kwargs)
 
     assert exc_info.value.status_code == 400
+
+
+# === validate_wf_engine_type_and_version: request without workflow_engine ===
+
+
+def _service_info_with_default_engines(default_engines: dict[str, str]) -> ServiceInfo:
+    return _make_service_info().model_copy(update={"default_workflow_engines": default_engines})
+
+
+@pytest.mark.parametrize("wf_engine", [None, ""])
+def test_validate_wf_engine_type_and_version_without_engine_returns_default_engine_of_type(
+    mocker: "MockerFixture", wf_engine: str | None
+) -> None:
+    service_info = _service_info_with_default_engines({"CWL": "cwltool", "WDL": "nextflow"})
+    mocker.patch("sapporo.validator.create_service_info", return_value=service_info)
+
+    assert validate_wf_engine_type_and_version(wf_engine, None, "WDL") == ("nextflow", None)
+
+
+def test_validate_wf_engine_type_and_version_with_engine_ignores_default_engine(mocker: "MockerFixture") -> None:
+    service_info = _service_info_with_default_engines({"CWL": "cwltool"})
+    mocker.patch("sapporo.validator.create_service_info", return_value=service_info)
+
+    assert validate_wf_engine_type_and_version("nextflow", "22.04", "CWL") == ("nextflow", "22.04")
+
+
+@pytest.mark.parametrize("wf_type", ["WDL", None, ""])
+def test_validate_wf_engine_type_and_version_without_engine_and_default_raises_400(
+    mocker: "MockerFixture", wf_type: str | None
+) -> None:
+    service_info = _service_info_with_default_engines({"CWL": "cwltool"})
+    mocker.patch("sapporo.validator.create_service_info", return_value=service_info)
+
+    with pytest.raises(HTTPException) as exc_info:
+        validate_wf_engine_type_and_version(None, None, wf_type)
+
+    assert exc_info.value.status_code == 400
+    assert "workflow_engine is required" in str(exc_info.value.detail)
+
+
+@pytest.mark.parametrize("wf_engine", [None, ""])
+def test_validate_wf_engine_type_and_version_with_version_but_without_engine_raises_400(
+    mocker: "MockerFixture", wf_engine: str | None
+) -> None:
+    service_info = _service_info_with_default_engines({"CWL": "cwltool"})
+    mocker.patch("sapporo.validator.create_service_info", return_value=service_info)
+
+    with pytest.raises(HTTPException) as exc_info:
+        validate_wf_engine_type_and_version(wf_engine, "3.1", "CWL")
+
+    assert exc_info.value.status_code == 400
+    assert "workflow_engine_version" in str(exc_info.value.detail)
+
+
+def test_validate_wf_engine_type_and_version_with_default_engine_that_is_not_supported_raises_400(
+    mocker: "MockerFixture",
+) -> None:
+    service_info = _service_info_with_default_engines({"CWL": "no-such-engine"})
+    mocker.patch("sapporo.validator.create_service_info", return_value=service_info)
+
+    with pytest.raises(HTTPException) as exc_info:
+        validate_wf_engine_type_and_version(None, None, "CWL")
+
+    assert exc_info.value.status_code == 400
+    assert "Invalid workflow_engine" in str(exc_info.value.detail)
+
+
+def test_validate_run_request_without_engine_stores_default_engine(mocker: "MockerFixture") -> None:
+    from sapporo.schemas import ExecutableWorkflows
+
+    service_info = _service_info_with_default_engines({"CWL": "cwltool"})
+    mocker.patch("sapporo.validator.create_service_info", return_value=service_info)
+    mocker.patch("sapporo.validator.create_executable_wfs", return_value=ExecutableWorkflows(workflows=[]))
+
+    result = validate_run_request(
+        wf_params=None,
+        wf_type="CWL",
+        wf_type_version="v1.0",
+        tags=None,
+        wf_engine=None,
+        wf_engine_version=None,
+        wf_engine_parameters=None,
+        wf_url="https://example.com/wf.cwl",
+        wf_attachment=[],
+        wf_attachment_obj=None,
+    )
+
+    assert result.workflow_engine == "cwltool"
+
+
+# === validate_run_id: values that are not a UUID ===
+
+
+@pytest.mark.parametrize(
+    "run_id",
+    [
+        "",
+        "..",
+        "does-not-exist",
+        "../../etc/passwd",
+        "aabbccdd-0000-0000-0000-00000000000",
+        "aabbccdd-0000-0000-0000-0000000000001",
+        "aabbccdd_0000_0000_0000_000000000000",
+        "aabbccdd-0000-0000-0000-00000000000g",
+        "aabbccdd-0000-0000-0000-000000000000\n",
+    ],
+)
+def test_validate_run_id_that_is_not_a_uuid_raises_404(mocker: "MockerFixture", tmp_path: Path, run_id: str) -> None:
+    from sapporo.config import AppConfig
+
+    # A directory that a path built from the value would reach must not make the run exist
+    tmp_path.joinpath("do", "does-not-exist").mkdir(parents=True)
+    mock_get_config(mocker, AppConfig(run_dir=tmp_path))
+
+    with pytest.raises(HTTPException) as exc_info:
+        validate_run_id(run_id, None)
+
+    assert exc_info.value.status_code == 404
+    assert exc_info.value.detail == f"Run ID {run_id} not found."
+
+
+@given(run_id=st.one_of(st.text(max_size=60), st.uuids().map(str)))
+def test_validate_run_id_pbt_unknown_id_always_raises_404(run_id: str) -> None:
+    import tempfile
+    from unittest.mock import patch
+
+    from sapporo.config import AppConfig
+
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        patch("sapporo.validator.get_config", return_value=AppConfig(run_dir=Path(tmp))),
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        validate_run_id(run_id, None)
+
+    assert exc_info.value.status_code == 404

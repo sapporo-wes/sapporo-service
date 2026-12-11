@@ -2,9 +2,11 @@
 
 import hashlib
 import json
+import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
+from urllib.parse import quote, urlsplit
 
 import pytest
 from hypothesis import given, settings
@@ -45,6 +47,33 @@ if TYPE_CHECKING:
     from pytest_mock import MockerFixture
 
 RUN_ID = "ab12cd34-ef56-7890-abcd-ef1234567890"
+# roc-validator resolves an identifier without a version to its newest Workflow Run Crate profile.
+WRROC_PROFILE = "workflow-run-crate-0.5"
+PROCESS_RUN_CRATE_PROFILE = "process-run-crate-0.5"
+
+
+def _entity(graph: list[dict[str, Any]], entity_id: str) -> dict[str, Any]:
+    matches = [e for e in graph if e["@id"] == entity_id]
+    assert len(matches) == 1, f"{entity_id} appears {len(matches)} times"
+    return matches[0]
+
+
+def _conforms_ids(entity: dict[str, Any]) -> list[str]:
+    conforms = entity.get("conformsTo", [])
+    if not isinstance(conforms, list):
+        conforms = [conforms]
+    return [c["@id"] for c in conforms]
+
+
+def _referenced_ids(value: Any) -> set[str]:
+    """Collect the @id of every reference ({"@id": ...} with no other key) inside a JSON-LD value."""
+    if isinstance(value, dict):
+        if set(value) == {"@id"}:
+            return {value["@id"]}
+        return set().union(*(_referenced_ids(v) for v in value.values()))
+    if isinstance(value, list):
+        return set().union(*(_referenced_ids(v) for v in value))
+    return set()
 
 
 # === create_base_crate ===
@@ -64,39 +93,18 @@ class TestCreateBaseCrate:
         context = crate.metadata.generate()["@context"]
         assert context[0] == f"{RO_CRATE_PROFILE}/context"
 
-    def test_root_conforms_to_three_profiles(self) -> None:
-        crate = create_base_crate()
-        root = None
-        for entity in crate.get_entities():
-            if entity.id == "./":
-                root = entity
-                break
-        assert root is not None
-        conforms = root.get("conformsTo", [])
-        if not isinstance(conforms, list):
-            conforms = [conforms]
-        conforms_ids = set()
-        for c in conforms:
-            if isinstance(c, dict):
-                conforms_ids.add(c["@id"])
-            elif hasattr(c, "id"):
-                conforms_ids.add(c.id)
-            else:
-                conforms_ids.add(str(c))
-        assert PROCESS_RUN_PROFILE in conforms_ids
-        assert WORKFLOW_RUN_PROFILE in conforms_ids
-        assert WORKFLOW_PROFILE in conforms_ids
+    def test_root_conforms_to_process_run_crate_only(self) -> None:
+        graph = create_base_crate().metadata.generate()["@graph"]
+        assert _entity(graph, "./")["conformsTo"] == {"@id": PROCESS_RUN_PROFILE}
+        assert _entity(graph, PROCESS_RUN_PROFILE)["@type"] == "CreativeWork"
 
-    def test_metadata_conforms_to_ro_crate(self) -> None:
-        crate = create_base_crate()
-        metadata = None
-        for entity in crate.get_entities():
-            if entity.id == "ro-crate-metadata.json":
-                metadata = entity
-                break
-        assert metadata is not None
-        conforms = metadata.get("conformsTo")
-        assert conforms is not None
+    def test_metadata_conforms_to_ro_crate_only(self) -> None:
+        graph = create_base_crate().metadata.generate()["@graph"]
+        assert _entity(graph, "ro-crate-metadata.json")["conformsTo"] == {"@id": RO_CRATE_PROFILE}
+
+    def test_root_has_no_main_entity(self) -> None:
+        graph = create_base_crate().metadata.generate()["@graph"]
+        assert "mainEntity" not in _entity(graph, "./")
 
 
 # === infer_parameter_type ===
@@ -312,6 +320,129 @@ class TestAddWorkflowEntity:
         req = make_run_request_form()
         wf = add_workflow_entity(crate, rd, req)
         assert wf.get("programmingLanguage") is not None
+
+    @staticmethod
+    def _assert_workflow_run_crate(graph: list[dict[str, Any]], wf_id: str) -> None:
+        root = _entity(graph, "./")
+        assert root["mainEntity"] == {"@id": wf_id}
+        assert _conforms_ids(root) == [PROCESS_RUN_PROFILE, WORKFLOW_RUN_PROFILE, WORKFLOW_PROFILE]
+        assert _conforms_ids(_entity(graph, "ro-crate-metadata.json")) == [RO_CRATE_PROFILE, WORKFLOW_PROFILE]
+        for profile in (WORKFLOW_RUN_PROFILE, WORKFLOW_PROFILE):
+            assert _entity(graph, profile)["@type"] == "CreativeWork"
+        wf = _entity(graph, wf_id)
+        assert wf["@type"] == ["File", "SoftwareSourceCode", "ComputationalWorkflow"]
+        assert "encodingFormat" in wf
+
+    @staticmethod
+    def _assert_process_run_crate(graph: list[dict[str, Any]], wf_id: str) -> None:
+        root = _entity(graph, "./")
+        assert "mainEntity" not in root
+        # A single value is an object, not an array of one object (RO-Crate 1.1 JSON-LD recommendation)
+        assert root["conformsTo"] == {"@id": PROCESS_RUN_PROFILE}
+        assert _entity(graph, "ro-crate-metadata.json")["conformsTo"] == {"@id": RO_CRATE_PROFILE}
+        graph_ids = {e["@id"] for e in graph}
+        assert WORKFLOW_RUN_PROFILE not in graph_ids
+        assert WORKFLOW_PROFILE not in graph_ids
+        wf = _entity(graph, wf_id)
+        assert wf["@type"] == ["SoftwareSourceCode", "ComputationalWorkflow"]
+        assert wf["conformsTo"] == {"@id": BIOSCHEMAS_COMPUTATIONAL_WORKFLOW}
+        assert "encodingFormat" not in wf
+        assert "url" not in wf
+        assert {"@id": wf_id} not in root.get("hasPart", [])
+
+    @pytest.mark.parametrize("workflow_url", ["https://example.com/wf.cwl", "http://example.com/a/wf.cwl?ref=main"])
+    def test_remote_url_declares_workflow_run_crate(self, tmp_path: Path, workflow_url: str) -> None:
+        rd = create_run_dir(tmp_path, RUN_ID)
+        crate = create_base_crate()
+        wf = add_workflow_entity(crate, rd, make_run_request_form(workflow_url=workflow_url))
+        assert wf.id == workflow_url
+        graph = crate.metadata.generate()["@graph"]
+        self._assert_workflow_run_crate(graph, workflow_url)
+        assert _entity(graph, workflow_url)["url"] == workflow_url
+
+    def test_local_file_declares_workflow_run_crate(self, tmp_path: Path) -> None:
+        rd = create_run_dir(tmp_path, RUN_ID)
+        rd.joinpath("exe", "sub").mkdir()
+        rd.joinpath("exe", "sub", "wf.cwl").write_text("class: Workflow", encoding="utf-8")
+        crate = create_base_crate()
+        wf = add_workflow_entity(crate, rd, make_run_request_form(workflow_url="sub/wf.cwl"))
+        assert wf.id == "exe/sub/wf.cwl"
+        self._assert_workflow_run_crate(crate.metadata.generate()["@graph"], "exe/sub/wf.cwl")
+
+    @pytest.mark.parametrize(
+        ("workflow_url", "expected_id", "expected_name"),
+        [
+            ("nonexistent.cwl", "#nonexistent.cwl", "nonexistent.cwl"),
+            ("dfc", "#dfc", "dfc"),
+            ("sub/dir/wf.cwl", "#sub/dir/wf.cwl", "wf.cwl"),
+            ("../../outside.cwl", "#../../outside.cwl", "outside.cwl"),
+            ("/nonexistent/abs.cwl", "#/nonexistent/abs.cwl", "abs.cwl"),
+            ("my workflow#1?.cwl", "#my%20workflow%231%3F.cwl", "my workflow#1?.cwl"),
+            ("ワークフロー.cwl", "#%E3%83%AF%E3%83%BC%E3%82%AF%E3%83%95%E3%83%AD%E3%83%BC.cwl", "ワークフロー.cwl"),
+            ("s3://bucket/wf.cwl", "#s3%3A//bucket/wf.cwl", "wf.cwl"),
+            ("//[", "#//%5B", "["),
+            ("null\x00byte.cwl", "#null%00byte.cwl", "null\x00byte.cwl"),
+        ],
+    )
+    def test_workflow_url_without_file_is_contextual_entity(
+        self, tmp_path: Path, workflow_url: str, expected_id: str, expected_name: str
+    ) -> None:
+        rd = create_run_dir(tmp_path, RUN_ID)
+        crate = create_base_crate()
+        wf = add_workflow_entity(crate, rd, make_run_request_form(workflow_url=workflow_url))
+        assert wf.id == expected_id
+        graph = crate.metadata.generate()["@graph"]
+        self._assert_process_run_crate(graph, expected_id)
+        assert _entity(graph, expected_id)["name"] == expected_name
+
+    def test_directory_under_exe_is_contextual_entity(self, tmp_path: Path) -> None:
+        rd = create_run_dir(tmp_path, RUN_ID)
+        rd.joinpath("exe", "pipeline").mkdir()
+        crate = create_base_crate()
+        wf = add_workflow_entity(crate, rd, make_run_request_form(workflow_url="pipeline"))
+        assert wf.id == "#pipeline"
+        self._assert_process_run_crate(crate.metadata.generate()["@graph"], "#pipeline")
+
+    def test_symlink_to_file_outside_run_dir_is_contextual_entity(self, tmp_path: Path) -> None:
+        rd = create_run_dir(tmp_path, RUN_ID)
+        outside = tmp_path / "outside.cwl"
+        outside.write_text("class: Workflow", encoding="utf-8")
+        rd.joinpath("exe", "wf.cwl").symlink_to(outside)
+        crate = create_base_crate()
+        wf = add_workflow_entity(crate, rd, make_run_request_form(workflow_url="wf.cwl"))
+        assert wf.id == "#wf.cwl"
+        self._assert_process_run_crate(crate.metadata.generate()["@graph"], "#wf.cwl")
+
+    def test_symlink_to_file_inside_run_dir_declares_workflow_run_crate(self, tmp_path: Path) -> None:
+        rd = create_run_dir(tmp_path, RUN_ID)
+        rd.joinpath("exe", "real.cwl").write_text("class: Workflow", encoding="utf-8")
+        rd.joinpath("exe", "link.cwl").symlink_to(rd.joinpath("exe", "real.cwl"))
+        crate = create_base_crate()
+        wf = add_workflow_entity(crate, rd, make_run_request_form(workflow_url="link.cwl"))
+        assert wf.id == "exe/real.cwl"
+        self._assert_workflow_run_crate(crate.metadata.generate()["@graph"], "exe/real.cwl")
+
+    @given(workflow_url=st.text(min_size=1))
+    @settings(max_examples=200, deadline=None)
+    def test_pbt_any_workflow_url_yields_one_of_the_two_shapes(self, workflow_url: str) -> None:
+        try:
+            is_http_url = urlsplit(workflow_url).scheme in {"http", "https"}
+        except ValueError:
+            is_http_url = False
+        with tempfile.TemporaryDirectory() as tmp:
+            rd = create_run_dir(Path(tmp).resolve(), RUN_ID)
+            crate = create_base_crate()
+            wf = add_workflow_entity(crate, rd, make_run_request_form(workflow_url=workflow_url))
+            graph = crate.metadata.generate()["@graph"]
+            if is_http_url:
+                self._assert_workflow_run_crate(graph, wf.id)
+            elif wf.id.startswith("#"):
+                assert wf.id == "#" + quote(workflow_url)
+                self._assert_process_run_crate(graph, wf.id)
+            else:
+                # A path that leaves exe/ and names a file of the run directory.
+                assert rd.joinpath(wf.id).is_file()
+                self._assert_workflow_run_crate(graph, wf.id)
 
 
 # === add_create_action ===
@@ -990,8 +1121,7 @@ class TestRoCrateFullGeneration:
         conforms = metadata.get("conformsTo")
         assert isinstance(conforms, list)
         conforms_ids = {c["@id"] for c in conforms}
-        assert "https://w3id.org/ro/crate/1.1" in conforms_ids
-        assert WORKFLOW_PROFILE in conforms_ids
+        assert conforms_ids == {RO_CRATE_PROFILE, WORKFLOW_PROFILE}
 
     def test_root_has_required_properties(self, tmp_path: Path) -> None:
         """Root Data Entity must have name, description, license (textual)."""
@@ -1047,7 +1177,7 @@ class TestRoCrateFullGeneration:
 
     @pytest.mark.slow
     def test_roc_validator_required_pass(self, tmp_path: Path) -> None:
-        """All REQUIRED checks must pass against workflow-run-crate profile."""
+        """All REQUIRED checks must pass against the Workflow Run Crate 0.5 profile."""
         from rocrate_validator.models import Severity, ValidationSettings
         from rocrate_validator.services import validate
 
@@ -1066,7 +1196,7 @@ class TestRoCrateFullGeneration:
 
         settings_obj = ValidationSettings(
             rocrate_uri=str(out_dir),
-            profile_identifier="workflow-run-crate",
+            profile_identifier=WRROC_PROFILE,
             requirement_severity=Severity.REQUIRED,
         )
         result = validate(settings_obj)
@@ -1096,7 +1226,7 @@ class TestRoCrateFullGeneration:
 
         settings_obj = ValidationSettings(
             rocrate_uri=str(out_dir),
-            profile_identifier="workflow-run-crate",
+            profile_identifier=WRROC_PROFILE,
             requirement_severity=Severity.RECOMMENDED,
         )
         result = validate(settings_obj)
@@ -1110,6 +1240,161 @@ class TestRoCrateFullGeneration:
         # local file WF, CWL File type, test-data-specific (no username),
         # encodingFormat on log/metadata File entities (cmd.txt, system_logs.json, etc.)
         assert len(recommended_issues) <= 25, f"Too many RECOMMENDED issues: {len(recommended_issues)}"
+
+
+# === workflow_url that is not a URL and not a file under exe/ ===
+
+
+def _run_request_without_workflow_file(workflow_url: str, workflow_type: str = "CWL") -> dict[str, Any]:
+    return {
+        "workflow_params": {"message_file": {"class": "File", "path": "input.txt"}, "count": 3},
+        "workflow_type": workflow_type,
+        "workflow_type_version": "v1.2",
+        "tags": {},
+        "workflow_engine": "cwltool",
+        "workflow_engine_version": None,
+        "workflow_engine_parameters": None,
+        "workflow_url": workflow_url,
+        "workflow_attachment": [
+            {
+                "filename": "input.txt",
+                "size": 6,
+                "headers": {"content-type": "application/octet-stream"},
+                "content_type": "application/octet-stream",
+            }
+        ],
+        "workflow_attachment_obj": [{"file_name": "data/remote.txt", "file_url": "https://example.com/remote.txt"}],
+    }
+
+
+def _create_run_dir_without_workflow_file(
+    tmp_path: Path, workflow_url: str, *, exit_code: str, workflow_type: str = "CWL"
+) -> Path:
+    rd = create_run_dir(
+        tmp_path,
+        RUN_ID,
+        state="COMPLETE" if exit_code == "0" else "EXECUTOR_ERROR",
+        run_request_dict=_run_request_without_workflow_file(workflow_url, workflow_type),
+        exit_code=exit_code,
+        start_time="2024-01-01T00:00:00Z",
+        end_time="2024-01-01T00:05:00Z",
+        wf_params='{"message_file": {"class": "File", "path": "input.txt"}, "count": 3}',
+        stdout_content="out\n",
+        stderr_content="" if exit_code == "0" else "ERROR: nonexistent.cwl not found\n",
+        cmd="docker run --rm quay.io/commonwl/cwltool:3.1.20260315121657 --outdir /out wf params.json",
+        output_files={"result.txt": "result\n"} if exit_code == "0" else None,
+    )
+    rd.joinpath("exe", "input.txt").write_text("hello\n", encoding="utf-8")
+    rd.joinpath("exe", "data").mkdir()
+    rd.joinpath("exe", "data", "remote.txt").write_text("remote\n", encoding="utf-8")
+    return rd
+
+
+class TestRoCrateWithoutWorkflowFile:
+    @pytest.mark.parametrize(
+        ("workflow_url", "workflow_type", "exit_code"),
+        [("nonexistent.cwl", "CWL", "1"), ("dfc", "dfast", "0"), ("dfc", "dfast", "1")],
+    )
+    def test_crate_declares_process_run_crate_only(
+        self, tmp_path: Path, workflow_url: str, workflow_type: str, exit_code: str
+    ) -> None:
+        rd = _create_run_dir_without_workflow_file(
+            tmp_path, workflow_url, exit_code=exit_code, workflow_type=workflow_type
+        )
+        graph = generate_ro_crate_metadata(rd)["@graph"]
+
+        root = _entity(graph, "./")
+        assert "mainEntity" not in root
+        assert root["conformsTo"] == {"@id": PROCESS_RUN_PROFILE}
+        assert _entity(graph, "ro-crate-metadata.json")["conformsTo"] == {"@id": RO_CRATE_PROFILE}
+        graph_ids = {e["@id"] for e in graph}
+        assert WORKFLOW_RUN_PROFILE not in graph_ids
+        assert WORKFLOW_PROFILE not in graph_ids
+        assert workflow_url not in graph_ids
+
+    def test_create_action_instrument_references_the_workflow(self, tmp_path: Path) -> None:
+        rd = _create_run_dir_without_workflow_file(tmp_path, "nonexistent.cwl", exit_code="1")
+        graph = generate_ro_crate_metadata(rd)["@graph"]
+
+        action = next(e for e in graph if e.get("@type") == "CreateAction")
+        assert action["instrument"] == {"@id": "#nonexistent.cwl"}
+        assert action["actionStatus"] == "http://schema.org/FailedActionStatus"
+        assert action["description"] == "Executed nonexistent.cwl using cwltool"
+        assert {"@id": action["@id"]} in _entity(graph, "./")["mentions"]
+
+    def test_workflow_keeps_language_version_and_parameters(self, tmp_path: Path) -> None:
+        rd = _create_run_dir_without_workflow_file(tmp_path, "nonexistent.cwl", exit_code="0")
+        graph = generate_ro_crate_metadata(rd)["@graph"]
+
+        wf = _entity(graph, "#nonexistent.cwl")
+        assert wf["@type"] == ["SoftwareSourceCode", "ComputationalWorkflow"]
+        assert wf["name"] == "nonexistent.cwl"
+        assert wf["version"] == "v1.2"
+        assert _entity(graph, wf["programmingLanguage"]["@id"])["@type"] == "ComputerLanguage"
+        input_ids = {ref["@id"] for ref in wf["input"]}
+        assert input_ids == {
+            "#param-input-message_file",
+            "#param-input-count",
+            "#param-input-file-input_txt",
+            "#param-input-obj-data/remote_txt",
+        }
+        assert wf["output"] == {"@id": "#param-output-outputs/result_txt"}
+
+    def test_attachments_are_input_files_of_the_action(self, tmp_path: Path) -> None:
+        rd = _create_run_dir_without_workflow_file(tmp_path, "nonexistent.cwl", exit_code="1")
+        graph = generate_ro_crate_metadata(rd)["@graph"]
+
+        action = next(e for e in graph if e.get("@type") == "CreateAction")
+        object_ids = {ref["@id"] for ref in action["object"]}
+        assert {"exe/input.txt", "exe/data/remote.txt"} <= object_ids
+        assert _entity(graph, "exe/data/remote.txt")["url"] == "https://example.com/remote.txt"
+
+    @pytest.mark.parametrize("workflow_url", ["nonexistent.cwl", "dfc", "my workflow#1?.cwl", "sub/dir/wf.cwl"])
+    def test_every_reference_resolves_to_an_entity(self, tmp_path: Path, workflow_url: str) -> None:
+        rd = _create_run_dir_without_workflow_file(tmp_path, workflow_url, exit_code="0")
+        graph = generate_ro_crate_metadata(rd)["@graph"]
+
+        graph_ids = {e["@id"] for e in graph}
+        dangling = {ref for ref in _referenced_ids(graph) if ref not in graph_ids and not ref.startswith("http")}
+        assert dangling == set()
+
+    @pytest.mark.slow
+    @pytest.mark.parametrize(
+        ("workflow_url", "workflow_type", "exit_code"),
+        [("nonexistent.cwl", "CWL", "1"), ("dfc", "dfast", "0"), ("my workflow#1?.cwl", "CWL", "1")],
+    )
+    def test_roc_validator_required_pass(
+        self, tmp_path: Path, workflow_url: str, workflow_type: str, exit_code: str
+    ) -> None:
+        from rocrate_validator.models import Severity, ValidationSettings
+        from rocrate_validator.services import validate
+
+        rd = _create_run_dir_without_workflow_file(
+            tmp_path, workflow_url, exit_code=exit_code, workflow_type=workflow_type
+        )
+        generate_ro_crate(str(rd))
+
+        result = validate(
+            ValidationSettings(
+                rocrate_uri=str(rd),
+                profile_identifier=PROCESS_RUN_CRATE_PROFILE,
+                requirement_severity=Severity.REQUIRED,
+            )
+        )
+
+        assert result.passed(), f"REQUIRED violations found: {[i.message for i in result.get_issues()]}"
+
+    @pytest.mark.slow
+    def test_roc_validator_detects_process_run_crate_profile(self, tmp_path: Path) -> None:
+        from rocrate_validator.models import ValidationSettings
+        from rocrate_validator.services import detect_profiles
+
+        rd = _create_run_dir_without_workflow_file(tmp_path, "nonexistent.cwl", exit_code="1")
+        generate_ro_crate(str(rd))
+
+        detected = detect_profiles(ValidationSettings(rocrate_uri=str(rd)))
+
+        assert [profile.identifier for profile in detected] == [PROCESS_RUN_CRATE_PROFILE]
 
 
 # === generate_ro_crate failure ===
@@ -1964,7 +2249,7 @@ class TestRobustness:
         assert sw.get("url") is None
 
     def test_missing_local_workflow_file_does_not_crash(self, tmp_path: Path) -> None:
-        """Local workflow file not on disk should not crash, uses URL string as identifier."""
+        """A workflow file that is not on disk becomes a contextual entity named after workflow_url."""
         rd = create_run_dir(
             tmp_path,
             RUN_ID,
@@ -1989,8 +2274,7 @@ class TestRobustness:
         assert "@graph" in jsonld
         graph = jsonld["@graph"]
         wf_entities = [e for e in graph if isinstance(e.get("@type"), list) and "ComputationalWorkflow" in e["@type"]]
-        assert len(wf_entities) >= 1
-        assert wf_entities[0]["@id"] == "nonexistent_wf.cwl"
+        assert [e["@id"] for e in wf_entities] == ["#nonexistent_wf.cwl"]
 
     def test_missing_run_request_raises_clear_error(self, tmp_path: Path) -> None:
         """Missing run_request.json should raise TypeError with descriptive message."""

@@ -1,294 +1,185 @@
 # WES Compatibility
 
-This document describes the compatibility between [GA4GH WES 1.1.0](https://ga4gh.github.io/workflow-execution-service-schemas/), sapporo-wes 2.0.0, and sapporo-wes 2.1.0.
+This document compares sapporo-wes 2.2.0 with [GA4GH WES 1.1.0](https://ga4gh.github.io/workflow-execution-service-schemas/). WES is the Workflow Execution Service API of the Global Alliance for Genomics and Health (GA4GH). sapporo-wes is the API specification that sapporo-service implements.
 
-```
-+-------------+    partial    +-----------------+   evolution   +-----------------+
-|  WES 1.1.0  |<-- compat --->|  sapporo 2.0.0  |-------------->|  sapporo 2.1.0  |
-|  (standard) |               |     (prev)      |               |    (current)    |
-+-------------+               +-----------------+               +-----------------+
-```
-
-- **WES 1.1.0 <-> sapporo 2.0.0**: Partially compatible. sapporo extends WES with multi-engine support, structured outputs, and additional endpoints, but introduces 2 breaking schema changes.
-- **sapporo 2.0.0 -> sapporo 2.1.0**: Evolutionary upgrade. Stricter input validation, new query/filtering capabilities, and `application/json` request support. One minor breaking change (`POST /runs` required fields).
+Every response of a WES endpoint validates against the WES 1.1.0 schema. sapporo adds endpoints, query parameters and fields to WES, and it requires some request fields that WES leaves optional.
 
 ## OpenAPI Specifications
 
 | Spec | YAML | SwaggerUI |
 |---|---|---|
 | WES 1.1.0 | [`workflow_execution_service.openapi.yaml`](https://github.com/ga4gh/workflow-execution-service-schemas/blob/1.1.0/openapi/workflow_execution_service.openapi.yaml) | [View](https://petstore.swagger.io/?url=https://raw.githubusercontent.com/ga4gh/workflow-execution-service-schemas/1.1.0/openapi/workflow_execution_service.openapi.yaml) |
-| sapporo 2.0.0 | [`openapi/sapporo-wes-spec-2.0.0.yml`](https://github.com/sapporo-wes/sapporo-service/blob/main/openapi/sapporo-wes-spec-2.0.0.yml) | [View](https://petstore.swagger.io/?url=https://raw.githubusercontent.com/sapporo-wes/sapporo-service/main/openapi/sapporo-wes-spec-2.0.0.yml) |
-| sapporo 2.1.0 | [`openapi/sapporo-wes-spec-2.1.0.yml`](https://github.com/sapporo-wes/sapporo-service/blob/main/openapi/sapporo-wes-spec-2.1.0.yml) | [View](https://petstore.swagger.io/?url=https://raw.githubusercontent.com/sapporo-wes/sapporo-service/main/openapi/sapporo-wes-spec-2.1.0.yml) |
+| sapporo-wes 2.0.0 | [`openapi/sapporo-wes-spec-2.0.0.yml`](https://github.com/sapporo-wes/sapporo-service/blob/main/openapi/sapporo-wes-spec-2.0.0.yml) | [View](https://petstore.swagger.io/?url=https://raw.githubusercontent.com/sapporo-wes/sapporo-service/main/openapi/sapporo-wes-spec-2.0.0.yml) |
+| sapporo-wes 2.1.0 | [`openapi/sapporo-wes-spec-2.1.0.yml`](https://github.com/sapporo-wes/sapporo-service/blob/main/openapi/sapporo-wes-spec-2.1.0.yml) | [View](https://petstore.swagger.io/?url=https://raw.githubusercontent.com/sapporo-wes/sapporo-service/main/openapi/sapporo-wes-spec-2.1.0.yml) |
+| sapporo-wes 2.2.0 | [`openapi/sapporo-wes-spec-2.2.0.yml`](https://github.com/sapporo-wes/sapporo-service/blob/main/openapi/sapporo-wes-spec-2.2.0.yml) | [View](https://petstore.swagger.io/?url=https://raw.githubusercontent.com/sapporo-wes/sapporo-service/main/openapi/sapporo-wes-spec-2.2.0.yml) |
 
-When the service is running, access `http://localhost:1122/docs` to explore the API interactively.
+When the service is running, open `http://localhost:1122/docs` to read the API of that instance.
 
-## WES 1.1.0 <-> sapporo 2.0.0
+## How sapporo Implements WES 1.1.0
 
-### Summary
+WES leaves some parts open. This section describes what sapporo returns in those parts.
 
-| # | Category | Item | WES 1.1.0 | sapporo 2.0.0 | Rationale | Related |
-|---|---|---|---|---|---|---|
-| 1-1 | Breaking | `ServiceInfo.default_workflow_engine_parameters` | `List[Param]` | `Dict[str, List[Param]]` | Multi-engine support requires engine-keyed parameters | [#185](https://github.com/ga4gh/workflow-execution-service-schemas/issues/185), [#220](https://github.com/ga4gh/workflow-execution-service-schemas/issues/220) |
-| 1-2 | Breaking | `RunLog.outputs` | `Dict[str, Any]` | `List[FileObject] \| null` | Structured output with downloadable URLs | [#226](https://github.com/ga4gh/workflow-execution-service-schemas/pull/226), [#228](https://github.com/ga4gh/workflow-execution-service-schemas/issues/228) |
-| 2-1 | Constraint | `POST /runs` `workflow_type` | optional (form) | **required** | Cannot execute without specifying type | - |
-| 2-2 | Constraint | `POST /runs` `workflow_engine` | optional | **required** | Cannot execute without specifying engine | - |
-| 2-3 | Constraint | `POST /runs` `requestBody` | `required: false` | `required: true` | Empty POST is meaningless | - |
-| 2-4 | Constraint | `ErrorResponse` fields | optional | required | Consistent error responses | - |
-| 2-5 | Constraint | `auth_instructions_url` | `string` | `string (format: uri)` | URL field should validate as URL | - |
-| 3-1 | Additive | `State` enum | 11 values | +`DELETED`, `DELETING` | Support for run deletion lifecycle | [#218](https://github.com/ga4gh/workflow-execution-service-schemas/issues/218) |
-| 3-2 | Additive | `workflow_params` type | `object` only | `object \| string` | Accommodate multipart form-data encoding | - |
-| 3-3 | Additive | `GET /runs` query params | `page_size`, `page_token` | +`sort_order`, `state`, `run_ids`, `latest` | Filtering and sorting support | [#220](https://github.com/ga4gh/workflow-execution-service-schemas/issues/220), [#230](https://github.com/ga4gh/workflow-execution-service-schemas/issues/230) |
-| 3-4 | Additive | `POST /runs` form field | - | `workflow_attachment_obj` | Remote file download via URL | [#224](https://github.com/ga4gh/workflow-execution-service-schemas/issues/224) |
-| 4-1 | Unimplemented | `GET /runs/{run_id}/tasks` | defined | returns 400 | Not planned; structural limitation (DinD) | - |
-| 4-2 | Unimplemented | `GET /runs/{run_id}/tasks/{task_id}` | defined | returns 400 | Same as above | - |
+### `RunLog.outputs`
 
-### 1-1. `ServiceInfo.default_workflow_engine_parameters` (Breaking)
-
-Type changed from flat array to object keyed by engine name.
+WES defines `outputs` as an object and does not define its content. sapporo returns one entry for each file under `outputs/` of the run directory. The key is the path of the file relative to `outputs/`. The value uses the field names of a CWL File object:
 
 ```json
-// WES 1.1.0: List[DefaultWorkflowEngineParameter]
-{
-  "default_workflow_engine_parameters": [
-    { "name": "--outdir", "type": "string", "default_value": "/tmp" }
-  ]
-}
-
-// sapporo 2.0.0: Dict[str, List[DefaultWorkflowEngineParameter]]
-{
-  "default_workflow_engine_parameters": {
-    "cwltool": [
-      { "name": "--outdir", "type": "string", "default_value": "/tmp" }
-    ],
-    "nextflow": []
-  }
-}
-```
-
-### 1-2. `RunLog.outputs` (Breaking)
-
-Type changed from free-form object to array of `FileObject`.
-
-```json
-// WES 1.1.0: Dict[str, Any]
 {
   "outputs": {
-    "output.txt": "s3://bucket/output.txt"
+    "qc/report.html": {
+      "class": "File",
+      "location": "http://localhost:1122/ga4gh/wes/v1/runs/29109b85-7935-4e13-8773-9def402c7775/outputs/qc/report.html",
+      "basename": "report.html"
+    }
   }
 }
+```
 
-// sapporo 2.0.0: List[FileObject] | null
+`location` is the URL of `GET /runs/{run_id}/outputs/{path}` for that file, so a client can download the file from it. `GET /runs/{run_id}/outputs` returns the same object.
+
+### `Log.stdout` and `Log.stderr`
+
+WES defines `stdout` and `stderr` of `run_log` as URLs, and does not define the endpoints behind them. sapporo returns the URLs of two sapporo endpoints:
+
+```json
 {
-  "outputs": [
-    {
-      "file_name": "output.txt",
-      "file_url": "http://localhost:1122/runs/abc123/outputs/output.txt"
-    }
+  "run_log": {
+    "stdout": "http://localhost:1122/ga4gh/wes/v1/runs/29109b85-7935-4e13-8773-9def402c7775/logs/stdout",
+    "stderr": "http://localhost:1122/ga4gh/wes/v1/runs/29109b85-7935-4e13-8773-9def402c7775/logs/stderr"
+  }
+}
+```
+
+`GET /runs/{run_id}/logs/stdout` and `GET /runs/{run_id}/logs/stderr` return the content of `stdout.log` and `stderr.log` of the run directory as `text/plain`. For a running run, the response is the log up to the time of the request. The endpoints accept the same token as `GET /runs/{run_id}`. If the run directory has no log file, `run_log` has no key for that log, and the endpoint returns 404.
+
+### `ServiceInfo.default_workflow_engine_parameters`
+
+WES defines a flat array of parameters and does not say which engine a parameter belongs to. One sapporo instance serves several engines, so sapporo adds `workflow_engine` to each item:
+
+```json
+{
+  "default_workflow_engine_parameters": [
+    { "name": "--cores", "type": "int", "default_value": "1", "workflow_engine": "snakemake" }
   ]
 }
 ```
 
-### 2-1 - 2-5. Constraint Changes
+### Task Endpoints
 
-**`POST /runs` required fields (2-1, 2-2, 2-3):**
+sapporo does not record a log for each task of a workflow. For an existing run, `GET /runs/{run_id}/tasks` returns 200 with an empty list:
 
-WES 1.1.0 form schema has no `required` list (all optional). sapporo enforces `workflow_type` and `workflow_engine` as required, and sets `requestBody.required: true`.
+```json
+{ "task_logs": [], "next_page_token": "" }
+```
 
-| Form field | WES 1.1.0 (form) | WES 1.1.0 (`RunRequest`) | sapporo 2.0.0 (form) |
+`GET /runs/{run_id}/tasks/{task_id}` returns 404, because no task ID exists. `RunLog` has no `task_logs_url` and no `task_logs`.
+
+### Fields Without a Value
+
+If an optional field has no value, sapporo leaves the key out of the response. sapporo does not send `null`. For example, `GET /runs/{run_id}` of a running run has no `end_time`, no `exit_code` and no `outputs`.
+
+`next_page_token` of `GET /runs` is an empty string on the last page.
+
+### `POST /runs` Without `workflow_engine`
+
+`workflow_engine` is optional, as in WES. If a request has no `workflow_engine`, sapporo uses the engine that `default_workflow_engines` of `GET /service-info` gives for the workflow type. If the service has no default engine for that type, `POST /runs` returns 400. If a request has `workflow_engine_version` but no `workflow_engine`, `POST /runs` also returns 400, because WES requires `workflow_engine` in that case.
+
+### Service Type and URL Path
+
+`GET /service-info` reports `type` as `{"group": "org.ga4gh", "artifact": "wes", "version": "1.1.0"}` and `supported_wes_versions` as `["1.1.0", "sapporo-wes-2.2.0"]`. You can replace both values in `service_info.json`.
+
+By default, sapporo serves the API under `/ga4gh/wes/v1`, which is the default path of the WES specification. sapporo also answers the same requests without the prefix. See [Configuration - URL Prefix](configuration.md#url-prefix).
+
+### Unknown Run ID
+
+A run ID that does not exist returns 404 on every endpoint. This includes an ID that is not a UUID.
+
+## Differences from WES 1.1.0
+
+### Stricter Requests
+
+| Item | WES 1.1.0 | sapporo-wes 2.2.0 | Reason |
 |---|---|---|---|
-| `workflow_type` | optional | **required** | **required** |
-| `workflow_type_version` | optional | **required** | optional |
-| `workflow_url` | optional | **required** | optional |
-| `workflow_engine` | optional | optional | **required** |
+| `POST /runs` form fields `workflow_type`, `workflow_type_version`, `workflow_url` | Optional in the form schema, required in `RunRequest` | Required | sapporo cannot run a workflow without them |
+| `POST /runs` `requestBody` | `required: false` | `required: true` | A request without a body cannot start a run |
+| `ErrorResponse` fields `msg`, `status_code` | Optional | Required | Every error response has both fields |
+| `auth_instructions_url` | `string` | `string` (`format: uri`) | sapporo validates the value as a URL |
 
-**`ErrorResponse` required fields (2-4):**
+### Additions
 
-```
-WES 1.1.0:      { msg?: string, status_code?: int }  // both optional
-sapporo 2.0.0:  { msg: string, status_code: int }    // both required
-```
+| Item | Addition | Reason |
+|---|---|---|
+| `State` | `DELETING`, `DELETED` | `DELETE /runs/{run_id}` deletes the files of a run and keeps the run in the list |
+| `workflow_params` | A string, in addition to an object | A client can send parameters that are not JSON, for example YAML text. `request.workflow_params` of `GET /runs/{run_id}` is then that string |
+| `POST /runs` | `workflow_attachment_obj`: a JSON array of `{"file_name": ..., "file_url": ...}` | sapporo downloads the files into the execution directory. `file_url` must use `http` or `https` |
+| `POST /runs` | An `application/json` request body, in addition to `multipart/form-data` | A request without a file upload does not need a form |
+| `GET /runs` | Query parameters `sort_order`, `state`, `run_ids`, `tags`, `latest` | Filtering and sorting |
+| `RunListResponse` | `total_runs` | The number of runs that match the query |
+| `DefaultWorkflowEngineParameter` | `workflow_engine` | See [`ServiceInfo.default_workflow_engine_parameters`](#serviceinfodefault_workflow_engine_parameters) |
+| `ServiceInfo` | `default_workflow_engines` | The engine that runs a request without `workflow_engine`, for each workflow type |
 
-**`auth_instructions_url` validation (2-5):**
-
-```
-WES 1.1.0:      string                // any string
-sapporo 2.0.0:  string (format: uri)  // validated as URL
-```
-
-### 3-1 - 3-4. Additive Changes
-
-**`State` enum (3-1):**
-
-sapporo adds `DELETED` and `DELETING` to support the run deletion lifecycle via `DELETE /runs/{run_id}`.
-
-```
-WES 1.1.0 (11 values):
-  UNKNOWN, QUEUED, INITIALIZING, RUNNING, PAUSED, COMPLETE,
-  EXECUTOR_ERROR, SYSTEM_ERROR, CANCELED, CANCELING, PREEMPTED
-
-sapporo 2.0.0 (13 values):
-  ... all of the above, plus: DELETED, DELETING
-```
-
-**`workflow_params` accepts string (3-2):**
-
-```
-WES 1.1.0:      Dict[str, Any]        // object only
-sapporo 2.0.0:  Dict[str, Any] | str  // object or JSON string
-```
-
-**`GET /runs` additional query parameters (3-3):**
+Query parameters of `GET /runs`. sapporo combines all filters with AND:
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `sort_order` | `"asc" \| "desc"` | `"desc"` | Sort by `start_time` |
-| `state` | `State \| null` | `null` | Filter by run state |
-| `run_ids` | `List[str] \| null` | `null` | Filter by specific run IDs |
-| `latest` | `bool \| null` | `true` | Return live state instead of snapshot |
+| `state` | `State` | - | Return only the runs in this state |
+| `run_ids` | List of strings (repeat the parameter) | - | Return only these runs |
+| `tags` | List of `key:value` strings (repeat the parameter) | - | Return only the runs that have all of these tags |
+| `latest` | `bool` | `false` | Read each listed run from its run directory instead of the run index |
 
-**`POST /runs` `workflow_attachment_obj` (3-4):**
+### Behavior
 
-Optional field containing a JSON array of `FileObject` to download remote files:
+| Item | Behavior |
+|---|---|
+| `GET /runs` | The response comes from the run index, and the index can be behind the run directory (see [Architecture - SQLite Index](architecture.md#sqlite-index)). To read the current state of a run, use `GET /runs/{run_id}` or `GET /runs/{run_id}/status`, or pass `latest=true` |
+| `system_state_counts` | sapporo counts the runs in the run index. If the request has a valid token, sapporo counts only the runs of that user |
 
-```json
-[
-  { "file_name": "path/to/file", "file_url": "https://example.com/file" }
-]
-```
-
-`file_url` must use `http` or `https`. `POST /runs` returns 400 for any other scheme.
-
-### Unimplemented Endpoints
-
-| Endpoint | WES 1.1.0 operation | sapporo status |
-|---|---|---|
-| `GET /runs/{run_id}/tasks` | `ListTasks` | Not implemented (returns 400). No plans to implement. |
-| `GET /runs/{run_id}/tasks/{task_id}` | `GetTask` | Not implemented (returns 400). No plans to implement. |
-
-### sapporo-only Extensions
-
-**Additional endpoints:**
+### sapporo-only Endpoints
 
 | Endpoint | Method | Description |
 |---|---|---|
-| `/runs/{run_id}` | `DELETE` | Delete a run and its associated files |
-| `/executable-workflows` | `GET` | List workflows the service can execute |
-| `/runs/{run_id}/outputs` | `GET` | List output files or download as zip |
-| `/runs/{run_id}/outputs/{path}` | `GET` | Download a specific output file |
-| `/runs/{run_id}/ro-crate` | `GET` | Download RO-Crate metadata or zip |
-| `/token` | `POST` | Authenticate and obtain a JWT token |
-| `/me` | `GET` | Return authenticated user information |
+| `/runs/{run_id}` | `DELETE` | Delete a run and its files |
+| `/runs` | `DELETE` | Delete the runs in `run_ids`. A request without `run_ids` returns 400 |
+| `/executable-workflows` | `GET` | List the workflows that the service can execute |
+| `/runs/{run_id}/outputs` | `GET` | List the output files. With `download=true`, download them as a ZIP file. `name` sets the name of the ZIP file and of its root directory |
+| `/runs/{run_id}/outputs/{path}` | `GET` | Download one output file |
+| `/runs/{run_id}/logs/stdout`, `/runs/{run_id}/logs/stderr` | `GET` | Download the standard output or the standard error of the workflow engine as plain text |
+| `/runs/{run_id}/ro-crate` | `GET` | Download the RO-Crate metadata. With `download=true`, download the whole crate as a ZIP file |
+| `/token` | `POST` | Authenticate and get a JSON Web Token (JWT) |
+| `/me` | `GET` | Return the user of the token |
 
-**Additional schemas:**
+## Changes Between sapporo-wes Versions
 
-| Schema | Description |
-|---|---|
-| `FileObject` | `{ file_name: str, file_url: str }` |
-| `OutputsListResponse` | `{ outputs: List[FileObject] }` |
-| `ExecutableWorkflows` | `{ workflows: List[str] }` |
-| `TokenResponse` | `{ access_token: str, token_type: str }` |
-| `MeResponse` | `{ username: str }` |
+### 2.1.0 to 2.2.0
 
-**Behavioral differences:**
+sapporo-service 2.5.0 implements sapporo-wes 2.2.0. These changes align the responses with the WES 1.1.0 schema.
 
-| Behavior | Description |
-|---|---|
-| `GET /runs` snapshot mode | Returns live state by default (`latest=true`); with `latest=false` returns the snapshot that is aggregated periodically |
-| `GET /runs/{run_id}` live state | Always reads the run directory and returns the latest state |
-| `system_state_counts` user scoping | When authenticated, counts only the authenticated user's runs |
-| `run_log.stdout` / `run_log.stderr` content | WES defines these fields as URLs. sapporo returns the content of `stdout.log` and `stderr.log` instead, so `GET /runs/{run_id}` carries the whole log |
-
-## sapporo 2.0.0 -> sapporo 2.1.0
-
-### Summary
-
-| # | Category | Item | sapporo 2.0.0 | sapporo 2.1.0 | Rationale | Related |
-|---|---|---|---|---|---|---|
-| A-1 | Constraint | `POST /runs` `workflow_type_version` | optional | **required** | Implicit auto-selection from service-info is error-prone | WES `RunRequest` requires it |
-| A-2 | Constraint | `POST /runs` `workflow_url` | optional | **required** | Entry workflow must be explicit, even with `workflow_attachment` | WES `RunRequest` requires it |
-| B-1 | Feature | `total_runs` in `RunListResponse` | not present | added | Total count for pagination | [#183](https://github.com/ga4gh/workflow-execution-service-schemas/pull/183) (merged to WES develop) |
-| B-2 | Feature | `POST /runs` `application/json` | `multipart/form-data` only | +`application/json` | Better DX; structured request without file upload | [#226](https://github.com/ga4gh/workflow-execution-service-schemas/pull/226) |
-| B-3 | Feature | `GET /runs` tag filtering | not present | `?tags=key:value` (repeatable, AND) | Tags are settable but not searchable in 2.0.0 | [#213](https://github.com/ga4gh/workflow-execution-service-schemas/pull/213) |
-| B-4 | Feature | `DELETE /runs` bulk delete | not present | `DELETE /runs?run_ids=id1&run_ids=id2` | No way to delete multiple runs at once | [#218](https://github.com/ga4gh/workflow-execution-service-schemas/issues/218) |
-| B-5 | Feature | `GET /runs/{run_id}/outputs` `name` param | not present | `?download=true&name=my_project` | ZIP file/dir name customization for downstream use | sapporo-only |
-
-### A-1, A-2. `POST /runs` Required Fields (Breaking)
-
-`workflow_type_version` and `workflow_url` are now required in the `POST /runs` form.
-
-| Form field | sapporo 2.0.0 | sapporo 2.1.0 |
+| Item | sapporo-wes 2.1.0 | sapporo-wes 2.2.0 |
 |---|---|---|
-| `workflow_type` | **required** | **required** |
-| `workflow_type_version` | optional (auto-selected from service-info) | **required** |
-| `workflow_url` | optional (empty string fallback) | **required** |
-| `workflow_engine` | **required** | **required** |
+| `RunLog.outputs` and `outputs` of `GET /runs/{run_id}/outputs` | Array of `{"file_name": ..., "file_url": ...}` | Object. The key is the file path, and the value has `class`, `location` and `basename` |
+| `ServiceInfo.default_workflow_engine_parameters` | Object with one array for each engine name | Array. Each item has `workflow_engine` |
+| `run_log.stdout`, `run_log.stderr` | The content of the logs | The URLs of `GET /runs/{run_id}/logs/stdout` and `GET /runs/{run_id}/logs/stderr` |
+| Optional field without a value | `null` | The key is absent |
+| `next_page_token` on the last page | `null` | `""` |
+| `GET /runs/{run_id}/tasks` | 400 | 200 with an empty `task_logs` |
+| `GET /runs/{run_id}/tasks/{task_id}` | 400 | 404 |
+| Run ID that is not a UUID | 400 | 404 |
+| `POST /runs` `workflow_engine` | Required | Optional |
+| `GET /runs` `latest` | Default `true` | Default `false` |
+| `start_time`, `end_time` | The value of the run directory, which can have no UTC offset | Always with a UTC offset, for example `2024-01-15T10:30:00Z` |
+| `ServiceInfo.type` (default) | `{"group": "sapporo-wes", "artifact": "wes", "version": "sapporo-wes-2.1.0"}` | `{"group": "org.ga4gh", "artifact": "wes", "version": "1.1.0"}` |
+| `ServiceInfo.supported_wes_versions` (default) | `["sapporo-wes-2.1.0"]` | `["1.1.0", "sapporo-wes-2.2.0"]` |
+| URL prefix (default) | None | `/ga4gh/wes/v1`. Requests without the prefix still work |
 
-**Migration:** Clients must explicitly provide `workflow_type_version` and `workflow_url`. For `workflow_attachment` uploads, use a relative path as `workflow_url`.
+### 2.0.0 to 2.1.0
 
-### B-1. `total_runs` in `RunListResponse`
-
-Added `total_runs` field to `RunListResponse` for pagination support. This aligns with WES [#183](https://github.com/ga4gh/workflow-execution-service-schemas/pull/183) which has been merged to the WES develop branch.
-
-```json
-{
-  "runs": [...],
-  "next_page_token": "...",
-  "total_runs": 42
-}
-```
-
-### B-2. `POST /runs` `application/json` Support
-
-`POST /runs` now accepts `application/json` in addition to `multipart/form-data`. The Content-Type header determines request parsing:
-
-- **`multipart/form-data`**: For requests with file uploads via `workflow_attachment` (unchanged from 2.0.0).
-- **`application/json`**: For requests without file uploads. Use `workflow_url` and `workflow_attachment_obj` for remote files.
-
-```json
-POST /runs
-Content-Type: application/json
-
-{
-  "workflow_type": "CWL",
-  "workflow_type_version": "v1.0",
-  "workflow_url": "https://example.com/workflow.cwl",
-  "workflow_engine": "cwltool",
-  "workflow_params": { "input": "https://example.com/data.txt" },
-  "workflow_attachment_obj": [
-    { "file_name": "helper.cwl", "file_url": "https://example.com/helper.cwl" }
-  ]
-}
-```
-
-### B-3. `GET /runs` Tag Filtering
-
-Added `tags` query parameter for filtering runs by tag key-value pairs. Multiple `tags` parameters can be specified and are combined with AND logic.
-
-```
-GET /runs?tags=project:genomics&tags=env:production
-```
-
-All existing filters (`state`, `run_ids`, `sort_order`) can be combined with `tags`. All filter parameters use AND logic.
-
-### B-4. `DELETE /runs` Bulk Delete
-
-Added `DELETE /runs` endpoint for bulk deletion. Requires `run_ids` query parameter; omitting it returns 400 to prevent accidental mass deletion.
-
-```
-DELETE /runs?run_ids=abc123&run_ids=def456
-```
-
-### B-5. `GET /runs/{run_id}/outputs` ZIP Name Customization
-
-Added `name` query parameter to `GET /runs/{run_id}/outputs` for customizing the ZIP download name. This affects both the download file name and the root directory name inside the ZIP.
-
-| Item | Default (`name` omitted) | Custom (`name=my_project`) |
+| Item | sapporo-wes 2.0.0 | sapporo-wes 2.1.0 |
 |---|---|---|
-| Download file name | `sapporo_{run_id}_outputs.zip` | `my_project.zip` |
-| ZIP root directory | `sapporo_{run_id}_outputs/` | `my_project/` |
-
-```
-GET /runs/{run_id}/outputs?download=true&name=my_project
-```
-
-The `name` parameter is ignored when `download=false` (default). The value is sanitized to prevent path traversal.
+| `POST /runs` `workflow_type_version` | Optional. sapporo selected a version from service-info | Required |
+| `POST /runs` `workflow_url` | Optional | Required. For an uploaded workflow, use the relative path of the attachment |
+| `RunListResponse.total_runs` | Absent | Added |
+| `POST /runs` request body | `multipart/form-data` | `multipart/form-data` or `application/json` |
+| `GET /runs` `tags` | Absent | Added |
+| `DELETE /runs` | Absent | Added |
+| `GET /runs/{run_id}/outputs` `name` | Absent | Added |

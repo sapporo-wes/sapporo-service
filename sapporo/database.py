@@ -121,6 +121,14 @@ def _run_summary_to_db_run(run_summary: RunSummary, username: str | None) -> Run
     )
 
 
+def _apply_run_summary(db_run: Run, run_summary: RunSummary) -> None:
+    """Copy the fields of a run summary that can change after submission into an index row."""
+    end_time = time_str_to_dt(run_summary.end_time) if run_summary.end_time else None
+    db_run.state = run_summary.state or State.UNKNOWN
+    db_run.end_time = end_time
+    db_run.tags = json.dumps(run_summary.tags)
+
+
 def _db_run_from_disk(run_id: str) -> Run | None:
     """Build an index row from a run directory.
 
@@ -174,14 +182,10 @@ def _incremental_sync(session: Session, disk_run_ids: set[str]) -> None:
         if db_run.state in terminal_states and read_state(run_id) == db_run.state:
             continue
         try:
-            run_summary = create_run_summary(run_id)
-            end_time = time_str_to_dt(run_summary.end_time) if run_summary.end_time else None
+            _apply_run_summary(db_run, create_run_summary(run_id))
         except Exception as e:
             LOGGER.warning("Skipping run that cannot be synced: run_id=%s, error=%s", run_id, e)
             continue
-        db_run.state = run_summary.state or State.UNKNOWN
-        db_run.end_time = end_time
-        db_run.tags = json.dumps(run_summary.tags)
         session.add(db_run)
         updated += 1
 
@@ -222,7 +226,8 @@ def init_db() -> None:
 def sync_run_db(run_id: str) -> None:
     """Refresh the index row of one run from its run directory.
 
-    Called after a run is deleted, so that the index shows DELETED before the next periodic sync.
+    Called when sapporo learns the state of a run, so that the index does not wait for the next
+    periodic sync.
     """
     engine = create_db_engine()
     SQLModel.metadata.create_all(engine)
@@ -232,6 +237,44 @@ def sync_run_db(run_id: str) -> None:
     with get_session() as session:
         session.merge(run)
         session.commit()
+
+
+def index_observed_state(run_id: str, state: State | None) -> None:
+    """Refresh the index row of a run when a request read a state that differs from the row.
+
+    Called by the endpoints that read one run from its run directory. A run without an index row is
+    left to the periodic sync, so that a run that cannot be indexed is not read again on every
+    request. The request has its answer already, so a failure is logged and not raised.
+    """
+    try:
+        with get_session() as session:
+            db_run = session.get(Run, run_id)
+        if db_run is not None and db_run.state != (state or State.UNKNOWN):
+            sync_run_db(run_id)
+    except Exception as e:
+        LOGGER.warning("Could not update the run index: run_id=%s, error=%s", run_id, e)
+
+
+def index_observed_summaries(run_summaries: list[RunSummary]) -> None:
+    """Write run summaries that a request read from the run directories into their index rows.
+
+    A run without an index row is left to the periodic sync. A failure is logged and not raised.
+    """
+    try:
+        with get_session() as session:
+            for run_summary in run_summaries:
+                db_run = session.get(Run, run_summary.run_id)
+                if db_run is None:
+                    continue
+                try:
+                    _apply_run_summary(db_run, run_summary)
+                except ValueError as e:
+                    LOGGER.warning("Skipping run that cannot be indexed: run_id=%s, error=%s", run_summary.run_id, e)
+                    continue
+                session.add(db_run)
+            session.commit()
+    except Exception as e:
+        LOGGER.warning("Could not update the run index: error=%s", e)
 
 
 def add_run_db(
@@ -367,7 +410,8 @@ def list_runs_db(
     run_ids: list[str] | None = None,
     username: str | None = None,
     tags: list[str] | None = None,
-) -> tuple[list[Run], str | None]:
+) -> tuple[list[Run], str]:
+    """Return one page of index rows and the token of the next page, which is empty on the last page."""
     query = select(Run)
     query = _build_filter_query(query, state, run_ids, username, tags)
 
@@ -376,7 +420,8 @@ def list_runs_db(
     else:
         query = query.order_by(Run.start_time.desc(), Run.run_id.desc())  # type: ignore[attr-defined]
 
-    if page_token is not None:
+    # An empty token is what the last page returns, so it selects the first page like no token
+    if page_token:
         token_data = _decode_page_token(page_token)
         start_time = datetime.fromisoformat(token_data.start_time)
         run_id = token_data.run_id
@@ -398,7 +443,7 @@ def list_runs_db(
         next_page_token = _encode_page_token(results[page_size - 1])
         results = results[:page_size]
     else:
-        next_page_token = None
+        next_page_token = ""
 
     return results, next_page_token
 

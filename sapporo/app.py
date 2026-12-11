@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from sapporo.auth import get_auth_config, is_insecure_idp_allowed
 from sapporo.config import PKG_DIR, add_openapi_info, get_config, logging_config
@@ -87,18 +88,53 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         return response
 
 
+class UrlPrefixMiddleware:
+    """Serve the API both under the URL prefix and without it.
+
+    Every request is passed on as a request under the prefix, with the prefix as the ASGI root path.
+    The routes then match in both cases, and the URLs that the app generates, such as the OpenAPI
+    URL of the Swagger UI, always carry the prefix. A reverse proxy that removes the prefix and a
+    client that calls the service directly therefore see the same API.
+    """
+
+    def __init__(self, app: ASGIApp, prefix: str) -> None:
+        self.app = app
+        self.prefix = prefix
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] in ("http", "websocket"):
+            path: str = scope["path"]
+            scope = dict(scope)
+            if path != self.prefix and not path.startswith(f"{self.prefix}/"):
+                scope["path"] = f"{self.prefix}{path}"
+                if "raw_path" in scope:
+                    scope["raw_path"] = self.prefix.encode("ascii") + scope["raw_path"]
+            scope["root_path"] = self.prefix
+        await self.app(scope, receive, send)
+
+
 def _validate_default_wf_engine_params(service_info: ServiceInfo) -> None:
     """Refuse default engine parameters that a request could not send.
 
     run.sh receives the defaults in the same way as workflow_engine_parameters of a request, so the
     same characters are refused.
     """
-    for wf_engine, params in service_info.default_workflow_engine_parameters.items():
-        for param in params:
-            for value in (param.name, param.default_value):
-                if value is not None and not is_safe_wf_engine_param_token(value):
-                    msg = f"default_workflow_engine_parameters of {wf_engine} contains forbidden characters: {value!r}"
-                    raise ValueError(msg)
+    for param in service_info.default_workflow_engine_parameters:
+        for value in (param.name, param.default_value):
+            if value is not None and not is_safe_wf_engine_param_token(value):
+                msg = f"default_workflow_engine_parameters of {param.workflow_engine} contains forbidden characters: {value!r}"
+                raise ValueError(msg)
+
+
+def _validate_default_wf_engines(service_info: ServiceInfo) -> None:
+    """Refuse a default engine that a request could not name itself."""
+    for wf_type, wf_engine in service_info.default_workflow_engines.items():
+        if wf_type not in service_info.workflow_type_versions:
+            msg = f"default_workflow_engines names a workflow type that is not in workflow_type_versions: {wf_type!r}"
+            raise ValueError(msg)
+        if wf_engine not in service_info.workflow_engine_versions:
+            msg = f"default_workflow_engines of {wf_type} names a workflow engine that is not in workflow_engine_versions: {wf_engine!r}"
+            raise ValueError(msg)
 
 
 def init_app_state() -> None:
@@ -116,6 +152,7 @@ def init_app_state() -> None:
     try:
         service_info = create_service_info()  # Cache and validate
         _validate_default_wf_engine_params(service_info)
+        _validate_default_wf_engines(service_info)
     except Exception as e:
         msg = f"Service info file is invalid: {service_info_path}"
         raise ValueError(msg) from e
@@ -219,7 +256,6 @@ def create_app() -> FastAPI:
     app_config = get_config()
 
     app = FastAPI(
-        root_path=app_config.url_prefix,
         debug=app_config.debug,
         lifespan=lifespan,
     )
@@ -248,6 +284,8 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    if app_config.url_prefix:
+        app.add_middleware(UrlPrefixMiddleware, prefix=app_config.url_prefix)
     fix_error_handler(app)
 
     add_openapi_info(app)

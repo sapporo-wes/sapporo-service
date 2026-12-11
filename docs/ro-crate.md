@@ -17,6 +17,8 @@ The generated RO-Crate metadata conforms to the following specifications:
 | WRROC Workflow Run Crate | 0.5 | sapporo treats engines as black boxes |
 | Workflow RO-Crate | 1.0 | Standard ComputationalWorkflow representation |
 
+Workflow RO-Crate requires the main workflow to be a file in the crate or a web resource. The crate therefore declares Workflow Run Crate and Workflow RO-Crate only if `workflow_url` is an `http` or `https` URL, or a file under `exe/`. For any other `workflow_url`, the crate declares only RO-Crate 1.1 and Process Run Crate 0.5. This is the case for a run that failed because the workflow file was not attached. It is also the case for a service with a custom `run.sh` that reads `workflow_url` as the name of a workflow.
+
 Provenance Run Crate is out of scope because it requires per-step execution info (`HowToStep`, `ControlAction`, `OrganizeAction`), which sapporo does not have. Sapporo delegates execution to workflow engines as black boxes and does not track individual step-level provenance.
 
 ## Generation Conditions
@@ -40,7 +42,7 @@ sapporo-service accepts arbitrary workflow engines and workflow languages via th
 |---|---|
 | Unknown workflow language (`ro-crate-py` `LANG_MAP` miss) | Generic `ComputerLanguage` entity with `name` = workflow type string. WDL is special-cased with `@id` = `https://openwdl.org` |
 | Unknown workflow engine (`_ENGINE_URL_MAP` miss) | `SoftwareApplication` with fragment identifier (`#engine_name`). No `url` property |
-| Local workflow file not found on disk | URL string used as-is for `ComputationalWorkflow` identifier |
+| `workflow_url` is not an `http` or `https` URL, and not a file under `exe/` | The workflow is a contextual entity with `@id` `#<workflow_url>` (percent-encoded) and `@type` `[SoftwareSourceCode, ComputationalWorkflow]`. The root has no `mainEntity`. See [Conformance](#conformance) |
 | File metadata I/O error (`stat`, read, hash) | Error suppressed; affected properties omitted from the entity |
 | Non-numeric `exit_code` | `FailedActionStatus` set; `exitCode` property omitted |
 | Output file disappeared after listing | File skipped; remaining outputs processed normally |
@@ -82,6 +84,8 @@ CreateAction (#run_id)
   +-- multiqcStats    -> File (MultiQC stats)
 ```
 
+The graph above is the graph of a crate that declares Workflow Run Crate. In a crate that declares only Process Run Crate (see [Conformance](#conformance)), the root has `conformsTo -> process/0.5` and no `mainEntity`, and the `ComputationalWorkflow` has `@type: [SoftwareSourceCode, ComputationalWorkflow]`. `CreateAction.instrument` references the `ComputationalWorkflow` in both cases.
+
 ### Root Data Entity
 
 The root dataset includes:
@@ -103,6 +107,8 @@ The `ComputationalWorkflow` entity represents the executed workflow. It conforms
 | `SMK` | Snakemake |
 
 Unknown workflow types fall back to a generic `ComputerLanguage` entity with `name` set to the type string. The MIME type (`encodingFormat`) falls back to `text/plain`. These fallbacks are normal operation and do not produce log output.
+
+If the workflow is not a file or a URL, the entity is a contextual entity. Its `@id` is the local identifier `#<workflow_url>` (percent-encoded), which Process Run Crate allows for a tool that the web does not describe. Its `@type` has no `File`, and it has no `encodingFormat`, because the crate has no file to describe. The root has no `mainEntity`, because `mainEntity` of the root is a property of Workflow RO-Crate.
 
 ### CreateAction
 
@@ -210,8 +216,8 @@ sapporo-cli generate-ro-crate ${run_dir}
 
 The generation flow:
 
-1. Create a base crate with WRROC profiles and sapporo context.
-2. Add the `ComputationalWorkflow` entity from the run request.
+1. Create a base crate with the Process Run Crate profile and sapporo context.
+2. Add the `ComputationalWorkflow` entity from the run request. If the workflow is a file or a URL, declare the Workflow Run Crate and Workflow RO-Crate profiles and set `mainEntity`.
 3. Add `SoftwareApplication` entities for the workflow engine and sapporo.
 4. Build the `CreateAction` with inputs, outputs, logs, and metadata.
 5. Run MultiQC in Docker and attach statistics.
@@ -223,13 +229,17 @@ Steps 5 to 7 are skipped when the `docker` command is not on PATH. Each command 
 
 ## Validation
 
-The generated RO-Crate metadata can be validated using [roc-validator](https://github.com/ResearchObject/roc-validator):
+You can validate a generated RO-Crate with [roc-validator](https://github.com/crs4/rocrate-validator). Pass the run directory and the Workflow Run Crate 0.5 profile:
 
 ```bash
-uv run roc-validator validate ro-crate-metadata.json
+uv run rocrate-validator validate --profile-identifier workflow-run-crate-0.5 <run_dir>
 ```
 
-All REQUIRED checks from the RO-Crate 1.1 specification should pass. RECOMMENDED checks may produce warnings for optional properties that sapporo does not populate (e.g., `author` on the Root Data Entity, `license` as a `CreativeWork` entity).
+For a crate that declares only Process Run Crate (see [Conformance](#conformance)), use `process-run-crate-0.5`.
+
+Always include the version in the profile identifier. Without a version, `workflow-run-crate` selects the newest Workflow Run Crate profile of the installed roc-validator. In roc-validator 0.14 or later, the newest profile is Workflow Run Crate 0.6, which requires RO-Crate 1.3, and the validation fails.
+
+All REQUIRED checks of the profile should pass. The Workflow Run Crate 0.5 profile includes the checks of RO-Crate 1.1, Process Run Crate 0.5 and Workflow RO-Crate 1.0. RECOMMENDED checks may produce warnings for optional properties that sapporo does not populate (e.g., `author` on the Root Data Entity, `license` as a `CreativeWork` entity).
 
 ## Example
 

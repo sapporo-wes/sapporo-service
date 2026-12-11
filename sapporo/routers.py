@@ -19,7 +19,15 @@ from sapporo.auth import (
     resolve_username,
 )
 from sapporo.config import GA4GH_WES_SPEC, SAPPORO_WES_SPEC_VERSION
-from sapporo.database import add_run_db, count_runs_db, db_runs_to_run_summaries, list_runs_db, system_state_counts
+from sapporo.database import (
+    add_run_db,
+    count_runs_db,
+    db_runs_to_run_summaries,
+    index_observed_state,
+    index_observed_summaries,
+    list_runs_db,
+    system_state_counts,
+)
 from sapporo.exceptions import raise_bad_request, raise_not_found
 from sapporo.factory import (
     create_executable_wfs,
@@ -41,6 +49,7 @@ from sapporo.run import (
     resolve_output_file,
     resolve_run_dir,
     ro_crate_zip_stream,
+    run_log_stream,
 )
 from sapporo.schemas import (
     BulkDeleteResponse,
@@ -78,10 +87,12 @@ _EXT = f"**sapporo-wes-{SAPPORO_WES_SPEC_VERSION} extension:**"
     + f"""\n
 {_EXT}
 
-- `system_state_count` is a snapshot that is aggregated every 30 minutes. It may not represent the latest state.
+- `system_state_counts` is counted from the run index. The index can be behind the run directories.
 - When authentication is enabled and a valid token is provided, `system_state_counts` shows only the runs belonging to the authenticated user.
+- `default_workflow_engines` names, for each workflow type, the workflow engine that runs a request without `workflow_engine`.
 """,
     response_model=ServiceInfo,
+    response_model_exclude_none=True,
 )
 async def get_service_info(
     token: str | None = auth_depends_factory(optional=True),
@@ -99,10 +110,11 @@ async def get_service_info(
     + f"""\n
 {_EXT}
 
-- By default, this endpoint returns the latest state of runs (reads each run directory).
-- If you want to use the snapshot for faster response, use `latest=false` query parameter. The snapshot is aggregated periodically and may not represent the latest state.
+- This endpoint answers from the run index. The index can be behind the run directories.
+- To read the current state of a run, use `GET /runs/{{run_id}}` or `GET /runs/{{run_id}}/status`, or use the `latest=true` query parameter.
 """,
     response_model=RunListResponse,
+    response_model_exclude_none=True,
 )
 async def list_runs(
     page_size: int = Query(
@@ -128,8 +140,8 @@ async def list_runs(
         description=f"{_EXT} A list of run IDs to retrieve specific runs.",
     ),
     latest: bool | None = Query(
-        True,
-        description=f"{_EXT} If True, return the latest state of runs instead of the snapshot.",
+        False,
+        description=f"{_EXT} If True, read each listed run from its run directory instead of the run index.",
     ),
     tags: list[str] | None = Query(
         None,
@@ -139,12 +151,21 @@ async def list_runs(
 ) -> RunListResponse:
     username = await resolve_username(token)
 
-    def read_page() -> tuple[list[RunSummary], str | None, int]:
+    def read_page() -> tuple[list[RunSummary], str, int]:
         db_runs, next_page_token = list_runs_db(page_size, page_token, sort_order, state, run_ids, username, tags)
-        if latest:  # noqa: SIM108
-            runs = [create_run_summary(run.run_id) for run in db_runs]
-        else:
-            runs = db_runs_to_run_summaries(db_runs)
+        if not latest:
+            return db_runs_to_run_summaries(db_runs), next_page_token, count_runs_db(state, run_ids, username, tags)
+
+        runs = [create_run_summary(run.run_id) for run in db_runs]
+        stale_runs = [run for db_run, run in zip(db_runs, runs, strict=True) if run.state != db_run.state]
+        if stale_runs:
+            index_observed_summaries(stale_runs)
+            if state is not None:
+                # The state filter ran on the rows that were stale, so the page is selected again
+                db_runs, next_page_token = list_runs_db(
+                    page_size, page_token, sort_order, state, run_ids, username, tags
+                )
+                runs = [run for run in map(create_run_summary, (r.run_id for r in db_runs)) if run.state == state]
         return runs, next_page_token, count_runs_db(state, run_ids, username, tags)
 
     # The index queries and up to page_size run directory reads block, so they run off the event loop
@@ -165,7 +186,8 @@ async def list_runs(
 {_EXT}
 
 - Added a field `workflow_attachment_obj`. With this field, download files from remote locations directly to the execution directory.
-- `workflow_type_version` and `workflow_url` are now required.
+- `workflow_type`, `workflow_type_version` and `workflow_url` are required.
+- If `workflow_engine` is omitted, the service uses the workflow engine that `default_workflow_engines` of `GET /service-info` gives for the workflow type.
 - Supports `application/json` request body in addition to `multipart/form-data`.
 - When `executable_workflows.json` lists workflows, `workflow_engine_parameters` is rejected with 400 and the `default_workflow_engine_parameters` of the service are used.
 """,
@@ -177,7 +199,7 @@ async def list_runs(
                 "multipart/form-data": {
                     "schema": {
                         "type": "object",
-                        "required": ["workflow_type", "workflow_type_version", "workflow_engine", "workflow_url"],
+                        "required": ["workflow_type", "workflow_type_version", "workflow_url"],
                         "properties": {
                             "workflow_params": {
                                 "type": "string",
@@ -207,8 +229,7 @@ async def list_runs(
                                 "type": "string",
                                 "description": GA4GH_WES_SPEC["components"]["schemas"]["RunRequest"]["properties"][
                                     "workflow_engine"
-                                ]["description"]
-                                + f" Optional in original WES 1.1.0, but required in sapporo-wes-{SAPPORO_WES_SPEC_VERSION}.",
+                                ]["description"],
                             },
                             "workflow_engine_version": {
                                 "type": "string",
@@ -305,7 +326,7 @@ async def _prepare_run(request: Request, run_id: str, username: str | None) -> R
             str(form.get("workflow_type", "")),
             str(form.get("workflow_type_version")) if form.get("workflow_type_version") is not None else None,
             str(form.get("tags")) if form.get("tags") is not None else None,
-            str(form.get("workflow_engine", "")),
+            str(form.get("workflow_engine")) if form.get("workflow_engine") is not None else None,
             str(form.get("workflow_engine_version")) if form.get("workflow_engine_version") is not None else None,
             str(form.get("workflow_engine_parameters")) if form.get("workflow_engine_parameters") is not None else None,
             str(form.get("workflow_url")) if form.get("workflow_url") is not None else None,
@@ -325,8 +346,11 @@ async def _prepare_run(request: Request, run_id: str, username: str | None) -> R
 {_EXT}
 
 - Always check the contents of the run dir and return the latest state of the run.
+- `outputs` has one entry for each output file. The key is the path of the file relative to the outputs directory.
+- `run_log.stdout` and `run_log.stderr` are the URLs of `GET /runs/{{run_id}}/logs/stdout` and `GET /runs/{{run_id}}/logs/stderr`. A log that the run has not written has no key.
 """,
     response_model=RunLog,
+    response_model_exclude_none=True,
 )
 async def get_run_log(
     run_id: str,
@@ -335,8 +359,13 @@ async def get_run_log(
     username = await resolve_username(token)
     validate_run_id(run_id, username)
 
+    def read_run_log() -> RunLog:
+        run_log = create_run_log(run_id)
+        index_observed_state(run_id, run_log.state)
+        return run_log
+
     # Reads the engine logs, so it runs off the event loop
-    return await asyncio.to_thread(create_run_log, run_id)
+    return await asyncio.to_thread(read_run_log)
 
 
 @router.get(
@@ -350,6 +379,7 @@ async def get_run_log(
 - Always check the contents of the run dir and return the latest state of the run.
 """,
     response_model=RunStatus,
+    response_model_exclude_none=True,
 )
 async def get_run_status(
     run_id: str,
@@ -358,7 +388,13 @@ async def get_run_status(
     username = await resolve_username(token)
     validate_run_id(run_id, username)
 
-    return create_run_status(run_id)
+    def read_run_status() -> RunStatus:
+        run_status = create_run_status(run_id)
+        index_observed_state(run_id, run_status.state)
+        return run_status
+
+    # Reads the run directory and the index, so it runs off the event loop
+    return await asyncio.to_thread(read_run_status)
 
 
 @router.get(
@@ -369,9 +405,10 @@ async def get_run_status(
     + f"""\n
 {_EXT}
 
-- This endpoint is not implemented and there are no plans to implement it.
+- The service does not record a log for each task, so `task_logs` is always empty.
 """,
     response_model=TaskListResponse,
+    response_model_exclude_none=True,
 )
 async def list_tasks(
     run_id: str,
@@ -383,8 +420,12 @@ async def list_tasks(
         None,
         description=GA4GH_WES_SPEC["paths"]["/runs/{run_id}/tasks"]["get"]["parameters"][2]["description"],
     ),
+    token: str | None = auth_depends_factory(),
 ) -> TaskListResponse:
-    raise_bad_request("Sorry, this endpoint is not implemented and there are no plans to implement it.")
+    username = await resolve_username(token)
+    validate_run_id(run_id, username)
+
+    return TaskListResponse(task_logs=[], next_page_token="")
 
 
 @router.get(
@@ -395,12 +436,20 @@ async def list_tasks(
     + f"""\n
 {_EXT}
 
-- This endpoint is not implemented and there are no plans to implement it.
+- The service does not record a log for each task, so this endpoint returns 404 for every task ID.
 """,
     response_model=TaskLog,
+    response_model_exclude_none=True,
 )
-async def get_task(run_id: str, task_id: str) -> TaskLog:
-    raise_bad_request("Sorry, this endpoint is not implemented and there are no plans to implement it.")
+async def get_task(
+    run_id: str,
+    task_id: str,
+    token: str | None = auth_depends_factory(),
+) -> TaskLog:
+    username = await resolve_username(token)
+    validate_run_id(run_id, username)
+
+    raise_not_found("Task ID", task_id)
 
 
 @router.post(
@@ -498,17 +547,18 @@ def list_executable_wfs() -> ExecutableWorkflows:
     response_model=None,
     responses={
         200: {
-            "description": "JSON: list of output files. ZIP (when download=true): archive of all outputs.",
+            "description": "JSON: the output files, keyed by file path. ZIP (when download=true): archive of all outputs.",
             "content": {
                 "application/json": {
                     "schema": {"$ref": "#/components/schemas/OutputsListResponse"},
                     "example": {
-                        "outputs": [
-                            {
-                                "file_name": "output.txt",
-                                "file_url": "http://localhost:1122/runs/abc123/outputs/output.txt",
+                        "outputs": {
+                            "output.txt": {
+                                "class": "File",
+                                "location": "http://localhost:1122/ga4gh/wes/v1/runs/abc123/outputs/output.txt",
+                                "basename": "output.txt",
                             }
-                        ]
+                        }
                     },
                 },
                 "application/zip": {
@@ -554,7 +604,7 @@ async def get_run_outputs_list(
     "/runs/{run_id}/outputs/{path:path}",
     tags=[TAG_EXT],
     summary="DownloadRunOutput",
-    description=f"{_EXT} Download a specific output file from a run. The path is taken as it is listed in `GET /runs/{{run_id}}/outputs`. A symlink is followed only when its target is inside the run directory.",
+    description=f"{_EXT} Download a specific output file from a run. The path is a key of `outputs` in `GET /runs/{{run_id}}/outputs`. A symlink is followed only when its target is inside the run directory.",
     response_model=None,
     responses={
         200: {
@@ -571,6 +621,59 @@ async def get_run_outputs(
     username = await resolve_username(token)
     validate_run_id(run_id, username)
     return FileResponse(resolve_output_file(run_id, path))
+
+
+_LOG_RESPONSES: dict[int | str, dict[str, object]] = {
+    200: {
+        "description": "The log as plain text",
+        "content": {"text/plain": {"schema": {"type": "string"}}},
+    }
+}
+
+
+def _log_description(stream_name: str, field: str) -> str:
+    return (
+        f"{_EXT} Get the {stream_name} of the workflow engine as plain text. `run_log.{field}` of "
+        "`GET /runs/{run_id}` is the URL of this endpoint. For a running run, the response is the log up to "
+        "the time of the request. Returns 404 when the run has not written the log."
+    )
+
+
+async def _run_log_response(run_id: str, key: Literal["stdout", "stderr"], token: str | None) -> StreamingResponse:
+    username = await resolve_username(token)
+    validate_run_id(run_id, username)
+    stream, content_length = await asyncio.to_thread(run_log_stream, run_id, key)
+    return StreamingResponse(stream, media_type="text/plain", headers={"Content-Length": str(content_length)})
+
+
+@router.get(
+    "/runs/{run_id}/logs/stdout",
+    tags=[TAG_EXT],
+    summary="DownloadRunStdout",
+    description=_log_description("standard output", "stdout"),
+    response_model=None,
+    responses=_LOG_RESPONSES,
+)
+async def get_run_stdout(
+    run_id: str,
+    token: str | None = auth_depends_factory(),
+) -> StreamingResponse:
+    return await _run_log_response(run_id, "stdout", token)
+
+
+@router.get(
+    "/runs/{run_id}/logs/stderr",
+    tags=[TAG_EXT],
+    summary="DownloadRunStderr",
+    description=_log_description("standard error", "stderr"),
+    response_model=None,
+    responses=_LOG_RESPONSES,
+)
+async def get_run_stderr(
+    run_id: str,
+    token: str | None = auth_depends_factory(),
+) -> StreamingResponse:
+    return await _run_log_response(run_id, "stderr", token)
 
 
 @router.get(

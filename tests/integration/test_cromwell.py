@@ -83,5 +83,5 @@ class TestCromwellArrayOutputs:
         assert state == "COMPLETE"
 
         log = get_run_log(sapporo_client, run_id)
-        names = {output["file_name"] for output in log["outputs"]}
+        names = set(log["outputs"])
         assert {"out_1.txt", "out_2.txt", "out_3.txt"} <= names

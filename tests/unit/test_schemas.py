@@ -136,7 +136,7 @@ def test_service_info_workflow_type_versions_structure() -> None:
         supported_wes_versions=["1.1.0"],
         supported_filesystem_protocols=["http", "https"],
         workflow_engine_versions={},
-        default_workflow_engine_parameters={},
+        default_workflow_engine_parameters=[],
         system_state_counts={},
         auth_instructions_url="https://example.com/auth",
         tags={},
@@ -156,3 +156,32 @@ def test_organization_with_valid_url_succeeds() -> None:
 def test_organization_with_invalid_url_raises_validation_error() -> None:
     with pytest.raises(ValidationError):
         Organization(name="Test", url="not-a-url")
+
+
+# === OutputObject ===
+
+
+def test_output_object_serializes_class_as_file() -> None:
+    from sapporo.schemas import OutputObject
+
+    output = OutputObject(location="http://localhost:1122/runs/x/outputs/a.txt", basename="a.txt")
+
+    assert output.model_dump(by_alias=True) == {
+        "class": "File",
+        "location": "http://localhost:1122/runs/x/outputs/a.txt",
+        "basename": "a.txt",
+    }
+
+
+def test_output_object_rejects_another_class() -> None:
+    from sapporo.schemas import OutputObject
+
+    with pytest.raises(ValidationError):
+        OutputObject.model_validate({"class": "Directory", "location": "http://localhost/x", "basename": "x"})
+
+
+def test_run_list_response_next_page_token_defaults_to_empty_string() -> None:
+    from sapporo.schemas import RunListResponse, TaskListResponse
+
+    assert RunListResponse(runs=[]).next_page_token == ""
+    assert TaskListResponse(task_logs=[]).next_page_token == ""

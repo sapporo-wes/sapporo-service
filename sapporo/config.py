@@ -23,7 +23,9 @@ def _load_pkg_dir() -> Path:
 @cache
 def _load_ga4gh_wes_spec() -> dict[str, Any]:
     pkg = _load_pkg_dir()
-    spec: dict[str, Any] = yaml.safe_load(pkg.joinpath("ga4gh-wes-spec-1.1.0.yml").read_text(encoding="utf-8"))
+    spec: dict[str, Any] = yaml.safe_load(
+        pkg.joinpath(f"ga4gh-wes-spec-{GA4GH_WES_SPEC_VERSION}.yml").read_text(encoding="utf-8")
+    )
     return spec
 
 
@@ -40,7 +42,11 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(msg)
 
 
-SAPPORO_WES_SPEC_VERSION = "2.1.0"
+GA4GH_WES_SPEC_VERSION = "1.1.0"
+SAPPORO_WES_SPEC_VERSION = "2.2.0"
+
+# The default base path of the WES specification
+GA4GH_WES_URL_PREFIX = "/ga4gh/wes/v1"
 
 
 # === Global configuration ===
@@ -76,13 +82,20 @@ class AppConfig(BaseSettings):
     service_info: Path = Field(default_factory=lambda: _pkg_path("service_info.json"))
     executable_workflows: Path = Field(default_factory=lambda: _pkg_path("executable_workflows.json"))
     run_sh: Path = Field(default_factory=lambda: _pkg_path("run.sh"))
-    url_prefix: str = Field(default="")
+    url_prefix: str = Field(default=GA4GH_WES_URL_PREFIX)
     base_url: str = Field(default="")
     allow_origin: str = Field(default="*")
     auth_config: Path = Field(default_factory=lambda: _pkg_path("auth_config.json"))
     run_remove_older_than_days: int | None = Field(default=None)
     snapshot_interval: int = Field(default=30)
     cancel_grace_seconds: int = Field(default=30)
+
+    @field_validator("url_prefix")
+    @classmethod
+    def _normalize_url_prefix(cls, v: str) -> str:
+        """Return the prefix as a path that starts with a slash and does not end with one. No prefix is ""."""
+        path = v.strip().strip("/")
+        return f"/{path}" if path else ""
 
     @field_validator("snapshot_interval")
     @classmethod
@@ -259,6 +272,37 @@ Key features of the API:
 """
 
 
+_NULL_SCHEMA = {"type": "null"}
+
+
+def drop_null_types(node: Any) -> Any:
+    """Remove the null alternative that Pydantic writes into the schema of an optional field.
+
+    WES declares an optional field by leaving it out of `required`, and a response leaves a field
+    without a value out, so the OpenAPI document must not offer null for it.
+    """
+    if isinstance(node, list):
+        return [drop_null_types(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+
+    schema = {key: drop_null_types(value) for key, value in node.items()}
+    any_of = schema.get("anyOf")
+    if not isinstance(any_of, list) or _NULL_SCHEMA not in any_of:
+        return schema
+
+    alternatives = [alternative for alternative in any_of if alternative != _NULL_SCHEMA]
+    del schema["anyOf"]
+    if "default" in schema and schema["default"] is None:
+        del schema["default"]
+    if len(alternatives) == 1 and isinstance(alternatives[0], dict):
+        # The keywords next to anyOf, such as the description of the field, win over the alternative
+        return {**alternatives[0], **schema}
+    if alternatives:
+        schema["anyOf"] = alternatives
+    return schema
+
+
 def add_openapi_info(app: FastAPI) -> None:
     app.title = "GA4GH Workflow Execution Service API specification extended for the Sapporo"
     app.version = SAPPORO_WES_SPEC_VERSION
@@ -342,8 +386,8 @@ def add_openapi_info(app: FastAPI) -> None:
                 "description": "OAuth2 password flow for sapporo authentication",
             },
         }
-        app.openapi_schema = openapi_schema
-        return openapi_schema
+        app.openapi_schema = drop_null_types(openapi_schema)
+        return app.openapi_schema
 
     app.openapi = custom_openapi  # type: ignore[method-assign]
 

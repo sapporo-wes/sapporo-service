@@ -5,14 +5,18 @@ import os
 from collections.abc import Generator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import pytest
 from fastapi.testclient import TestClient
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
 
 from tests.unit.conftest import (
     create_run_dir,
     create_test_client,
     default_auth_config_dict,
+    wes_schema_errors,
     write_auth_config,
 )
 
@@ -164,6 +168,605 @@ class TestGetServiceInfo:
         assert "system_state_counts" in body
         assert isinstance(body["system_state_counts"], dict)
 
+    def test_default_workflow_engine_parameters_is_array_with_workflow_engine(
+        self, mocker: "MockerFixture", tmp_path: Path
+    ) -> None:
+        client = create_test_client(mocker, tmp_path)
+
+        body = client.get("/service-info").json()
+
+        assert body["default_workflow_engine_parameters"] == [
+            {"name": "--cores", "type": "int", "default_value": "1", "workflow_engine": "snakemake"}
+        ]
+
+    def test_optional_field_without_value_is_omitted(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        client = create_test_client(mocker, tmp_path)
+
+        body = client.get("/service-info").json()
+
+        assert "environment" not in body
+        assert None not in body.values()
+
+    def test_default_type_is_ga4gh_wes(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        from sapporo.config import SAPPORO_WES_SPEC_VERSION
+
+        client = create_test_client(mocker, tmp_path)
+
+        body = client.get("/service-info").json()
+
+        assert body["type"] == {"group": "org.ga4gh", "artifact": "wes", "version": "1.1.0"}
+        assert body["supported_wes_versions"] == ["1.1.0", f"sapporo-wes-{SAPPORO_WES_SPEC_VERSION}"]
+
+    def test_default_workflow_engines_are_returned(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        client = create_test_client(mocker, tmp_path)
+
+        body = client.get("/service-info").json()
+
+        assert body["default_workflow_engines"]["CWL"] == "cwltool"
+        assert set(body["default_workflow_engines"]) <= set(body["workflow_type_versions"])
+        assert set(body["default_workflow_engines"].values()) <= set(body["workflow_engine_versions"])
+
+
+# === Conformance to the GA4GH WES 1.1.0 schema ===
+
+# The states that WES 1.1.0 defines. DELETING and DELETED are additions of sapporo-wes.
+_WES_STATES = [
+    "UNKNOWN",
+    "QUEUED",
+    "INITIALIZING",
+    "RUNNING",
+    "PAUSED",
+    "COMPLETE",
+    "EXECUTOR_ERROR",
+    "SYSTEM_ERROR",
+    "CANCELED",
+    "CANCELING",
+    "PREEMPTED",
+]
+
+
+class TestWesConformance:
+    """Every response of a WES endpoint validates against the schema of the bundled WES 1.1.0 specification."""
+
+    def test_validator_rejects_the_responses_of_sapporo_wes_2_1_0(self) -> None:
+        # Guards the checker itself: a validator that accepts everything would make the tests below pass
+        assert wes_schema_errors("RunListResponse", {"runs": [], "next_page_token": None}) == [
+            "next_page_token: None is not of type 'string'"
+        ]
+        assert wes_schema_errors("RunLog", {"outputs": [{"file_name": "a", "file_url": "b"}]}) == [
+            "outputs: [{'file_name': 'a', 'file_url': 'b'}] is not of type 'object'"
+        ]
+        assert "environment: None is not of type 'string'" in wes_schema_errors("ServiceInfo", {"environment": None})
+
+    def test_service_info(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        _post_run_form(client)
+
+        res = client.get("/service-info")
+
+        assert res.status_code == 200
+        assert wes_schema_errors("ServiceInfo", res.json()) == []
+
+    def test_service_info_built_from_an_empty_file(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        from sapporo.config import AppConfig
+
+        si_path = tmp_path / "service_info.json"
+        si_path.write_text("{}", encoding="utf-8")
+        (tmp_path / "runs").mkdir()
+        client = create_test_client(mocker, tmp_path / "runs", AppConfig(service_info=si_path))
+
+        assert wes_schema_errors("ServiceInfo", client.get("/service-info").json()) == []
+
+    @pytest.mark.parametrize("latest", ["false", "true"])
+    def test_list_runs(self, mocker: "MockerFixture", tmp_path: Path, latest: str) -> None:
+        from sapporo.database import init_db
+
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        assert wes_schema_errors("RunListResponse", client.get("/runs", params={"latest": latest}).json()) == []
+
+        for i, state in enumerate(_WES_STATES):
+            create_run_dir(
+                tmp_path,
+                f"aabbccdd-0000-0000-0000-00000000d0{i:02d}",
+                state=state,
+                end_time="2024-01-15T10:35:00" if state == "COMPLETE" else None,
+                tags={"project": "wes"},
+            )
+        init_db()
+
+        first = client.get("/runs", params={"latest": latest, "page_size": 4}).json()
+        second = client.get("/runs", params={"latest": latest, "page_token": first["next_page_token"]}).json()
+
+        assert len(first["runs"]) == 4
+        assert first["total_runs"] == len(_WES_STATES)
+        assert wes_schema_errors("RunListResponse", first) == []
+        assert wes_schema_errors("RunListResponse", second) == []
+
+    def test_run_from_submission_to_status_and_cancel(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+
+        posted = client.post(
+            "/runs",
+            data={
+                "workflow_type": "CWL",
+                "workflow_type_version": "v1.0",
+                "workflow_url": "https://example.com/wf.cwl",
+            },
+        )
+        run_id = posted.json()["run_id"]
+
+        assert wes_schema_errors("RunId", posted.json()) == []
+        assert wes_schema_errors("RunLog", client.get(f"/runs/{run_id}").json()) == []
+        assert wes_schema_errors("RunStatus", client.get(f"/runs/{run_id}/status").json()) == []
+        assert wes_schema_errors("TaskListResponse", client.get(f"/runs/{run_id}/tasks").json()) == []
+        assert wes_schema_errors("RunId", client.post(f"/runs/{run_id}/cancel").json()) == []
+
+    def test_finished_run_log(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-00000000d101"
+        create_run_dir(
+            tmp_path,
+            run_id,
+            state="COMPLETE",
+            start_time="2024-01-15T10:30:00Z",
+            end_time="2024-01-15T10:35:00",
+            exit_code="0",
+            cmd="docker run cwltool wf.cwl",
+            stdout_content="out",
+            stderr_content="err",
+            run_request_dict={
+                "workflow_params": {"message": "Hello", "optional": None},
+                "workflow_type": "CWL",
+                "workflow_type_version": "v1.0",
+                "tags": {"project": "wes"},
+                "workflow_engine": "cwltool",
+                "workflow_engine_version": None,
+                "workflow_engine_parameters": None,
+                "workflow_url": "hello.cwl",
+            },
+            outputs_json=[
+                {"file_name": "hello.txt", "file_url": f"http://localhost:1122/runs/{run_id}/outputs/hello.txt"}
+            ],
+        )
+
+        body = client.get(f"/runs/{run_id}").json()
+
+        assert wes_schema_errors("RunLog", body) == []
+        assert body["request"]["workflow_params"] == {"message": "Hello", "optional": None}
+        assert body["run_log"]["end_time"] == "2024-01-15T10:35:00Z"
+        assert isinstance(body["outputs"], dict)
+
+    @pytest.mark.parametrize(
+        ("path", "status_code"),
+        [
+            ("/runs/00000000-0000-0000-0000-ffffffffffff", 404),
+            ("/runs/does-not-exist", 404),
+            ("/runs/does-not-exist/status", 404),
+            ("/runs/does-not-exist/tasks", 404),
+            ("/runs/does-not-exist/tasks/some-task-id", 404),
+            ("/runs?page_size=0", 400),
+            ("/runs?page_token=broken", 400),
+        ],
+    )
+    def test_error_responses(self, mocker: "MockerFixture", tmp_path: Path, path: str, status_code: int) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+
+        res = client.get(path)
+
+        assert res.status_code == status_code
+        assert res.json()["status_code"] == status_code
+        assert wes_schema_errors("ErrorResponse", res.json()) == []
+
+    @settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+    @given(
+        state=st.sampled_from(_WES_STATES),
+        optional_files=st.fixed_dictionaries(
+            {
+                "end_time": st.none() | st.sampled_from(["2024-01-15T10:35:00", "2024-01-15T10:35:00Z", ""]),
+                "exit_code": st.none() | st.sampled_from(["0", "1", "138", "not-a-number"]),
+                "cmd": st.none() | st.sampled_from(["", "docker run x", "unbalanced 'quote"]),
+                "stdout_content": st.none() | st.text(max_size=20),
+                "stderr_content": st.none() | st.text(max_size=20),
+                "system_logs_content": st.none() | st.sampled_from(["[]", '["a"]', ""]),
+                "outputs_json": st.none()
+                | st.lists(
+                    st.fixed_dictionaries(
+                        {"file_name": st.text(min_size=1, max_size=12), "file_url": st.text(max_size=20)}
+                    ),
+                    max_size=3,
+                ),
+            }
+        ),
+        run_request=st.none()
+        | st.fixed_dictionaries(
+            {
+                "workflow_params": st.dictionaries(
+                    st.text(max_size=5), st.none() | st.integers() | st.text(max_size=5)
+                ),
+                "workflow_type": st.just("CWL"),
+                "workflow_type_version": st.just("v1.0"),
+                "tags": st.none() | st.dictionaries(st.text(max_size=5), st.text(max_size=5), max_size=2),
+                "workflow_engine": st.just("cwltool"),
+                "workflow_engine_version": st.none() | st.just("3.1"),
+                "workflow_engine_parameters": st.none() | st.dictionaries(st.text(max_size=5), st.text(max_size=5)),
+                "workflow_url": st.just("https://example.com/wf.cwl"),
+            }
+        ),
+    )
+    def test_pbt_run_with_any_set_of_control_files_conforms(
+        self,
+        mocker: "MockerFixture",
+        tmp_path: Path,
+        state: str,
+        optional_files: dict[str, Any],
+        run_request: dict[str, Any] | None,
+    ) -> None:
+        """Property: whatever control files a run directory holds, its run log, status and summary conform."""
+        from uuid import uuid4
+
+        from sapporo.config import RUN_DIR_STRUCTURE
+        from sapporo.database import sync_run_db
+
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = str(uuid4())
+        rd = create_run_dir(tmp_path, run_id, state=state, run_request_dict=run_request, **optional_files)
+        if run_request is None:
+            rd.joinpath(RUN_DIR_STRUCTURE["run_request"]).unlink()
+        sync_run_db(run_id)
+
+        run_log = client.get(f"/runs/{run_id}").json()
+        run_list = client.get("/runs", params={"run_ids": run_id}).json()
+
+        assert wes_schema_errors("RunLog", run_log) == []
+        assert wes_schema_errors("RunStatus", client.get(f"/runs/{run_id}/status").json()) == []
+        assert [run["run_id"] for run in run_list["runs"]] == [run_id]
+        assert wes_schema_errors("RunListResponse", run_list) == []
+
+
+# === GET /runs/{run_id}/logs/stdout and /logs/stderr ===
+
+_LOG_NAMES = ["stdout", "stderr"]
+
+
+def _create_run_dir_with_log(
+    tmp_path: Path, run_id: str, log_name: str, content: bytes, state: str = "COMPLETE"
+) -> Path:
+    from sapporo.config import RUN_DIR_STRUCTURE
+
+    rd = create_run_dir(tmp_path, run_id, state=state)
+    rd.joinpath(RUN_DIR_STRUCTURE[log_name]).write_bytes(content)
+    return rd
+
+
+class TestGetRunLogFile:
+    @pytest.mark.parametrize("log_name", _LOG_NAMES)
+    def test_returns_log_as_plain_text_without_change(
+        self, mocker: "MockerFixture", tmp_path: Path, log_name: str
+    ) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-00000000e001"
+        content = b"\n  first line\nsecond line\n\n"
+        _create_run_dir_with_log(tmp_path, run_id, log_name, content)
+
+        res = client.get(f"/runs/{run_id}/logs/{log_name}")
+
+        assert res.status_code == 200
+        assert res.headers["content-type"] == "text/plain; charset=utf-8"
+        assert res.headers["content-length"] == str(len(content))
+        assert res.content == content
+
+    def test_stdout_and_stderr_are_not_mixed_up(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-00000000e002"
+        create_run_dir(tmp_path, run_id, stdout_content="to stdout", stderr_content="to stderr")
+
+        assert client.get(f"/runs/{run_id}/logs/stdout").text == "to stdout"
+        assert client.get(f"/runs/{run_id}/logs/stderr").text == "to stderr"
+
+    @pytest.mark.parametrize("log_name", _LOG_NAMES)
+    def test_empty_log_returns_200_with_empty_body(
+        self, mocker: "MockerFixture", tmp_path: Path, log_name: str
+    ) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-00000000e003"
+        _create_run_dir_with_log(tmp_path, run_id, log_name, b"", state="RUNNING")
+
+        res = client.get(f"/runs/{run_id}/logs/{log_name}")
+
+        assert res.status_code == 200
+        assert res.headers["content-length"] == "0"
+        assert res.content == b""
+
+    def test_bytes_that_are_not_utf8_are_returned_as_they_are(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-00000000e004"
+        content = b"ok \xff\xfe end\x00\r\n"
+        _create_run_dir_with_log(tmp_path, run_id, "stderr", content)
+
+        res = client.get(f"/runs/{run_id}/logs/stderr")
+
+        assert res.status_code == 200
+        assert res.content == content
+
+    @pytest.mark.parametrize("offset", [-1, 0, 1])
+    @pytest.mark.parametrize("chunks", [1, 3])
+    def test_log_around_the_chunk_size_is_returned_completely(
+        self, mocker: "MockerFixture", tmp_path: Path, chunks: int, offset: int
+    ) -> None:
+        from sapporo.run import LOG_CHUNK_SIZE
+
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-00000000e005"
+        size = LOG_CHUNK_SIZE * chunks + offset
+        content = bytes(i % 251 for i in range(size))
+        _create_run_dir_with_log(tmp_path, run_id, "stdout", content)
+
+        res = client.get(f"/runs/{run_id}/logs/stdout")
+
+        assert res.status_code == 200
+        assert res.headers["content-length"] == str(size)
+        assert res.content == content
+
+    @pytest.mark.parametrize("log_name", _LOG_NAMES)
+    @pytest.mark.parametrize("state", ["QUEUED", "RUNNING", "DELETED"])
+    def test_run_without_the_log_file_returns_404(
+        self, mocker: "MockerFixture", tmp_path: Path, state: str, log_name: str
+    ) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-00000000e006"
+        create_run_dir(tmp_path, run_id, state=state)
+
+        res = client.get(f"/runs/{run_id}/logs/{log_name}")
+
+        assert res.status_code == 404
+        assert res.json() == {"msg": f"Log {log_name} not found.", "status_code": 404}
+        assert wes_schema_errors("ErrorResponse", res.json()) == []
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/runs/00000000-0000-0000-0000-ffffffffffff/logs/stdout",
+            "/runs/00000000-0000-0000-0000-ffffffffffff/logs/stderr",
+            "/runs/does-not-exist/logs/stdout",
+            "/runs/../logs/stderr",
+        ],
+    )
+    def test_unknown_run_returns_404(self, mocker: "MockerFixture", tmp_path: Path, path: str) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+
+        res = client.get(path)
+
+        assert res.status_code == 404
+        assert res.json()["status_code"] == 404
+
+    @pytest.mark.parametrize("log_name", ["", "stdout.log", "STDOUT", "system_logs", "cmd", "../state.txt", "stdout/x"])
+    def test_other_log_name_returns_404(self, mocker: "MockerFixture", tmp_path: Path, log_name: str) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-00000000e007"
+        create_run_dir(tmp_path, run_id, stdout_content="out", stderr_content="err", cmd="docker run secret-cmd")
+
+        res = client.get(f"/runs/{run_id}/logs/{log_name}")
+
+        assert res.status_code == 404
+        assert "secret-cmd" not in res.text
+
+    @pytest.mark.parametrize("log_name", _LOG_NAMES)
+    def test_symlinked_log_returns_404(self, mocker: "MockerFixture", tmp_path: Path, log_name: str) -> None:
+        from sapporo.config import RUN_DIR_STRUCTURE
+
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-00000000e008"
+        rd = create_run_dir(tmp_path, run_id)
+        secret = tmp_path / "secret.txt"
+        secret.write_text("top secret", encoding="utf-8")
+        rd.joinpath(RUN_DIR_STRUCTURE[log_name]).symlink_to(secret)
+
+        res = client.get(f"/runs/{run_id}/logs/{log_name}")
+
+        assert res.status_code == 404
+        assert "top secret" not in res.text
+
+    def test_fifo_in_place_of_log_returns_404(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        from sapporo.config import RUN_DIR_STRUCTURE
+
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-00000000e009"
+        rd = create_run_dir(tmp_path, run_id)
+        os.mkfifo(rd / RUN_DIR_STRUCTURE["stderr"])
+
+        res = client.get(f"/runs/{run_id}/logs/stderr")
+
+        assert res.status_code == 404
+
+    @pytest.mark.parametrize("method", ["post", "put", "delete"])
+    def test_other_method_returns_405(self, mocker: "MockerFixture", tmp_path: Path, method: str) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-00000000e00a"
+        rd = create_run_dir(tmp_path, run_id, stdout_content="out")
+
+        res = getattr(client, method)(f"/runs/{run_id}/logs/stdout")
+
+        assert res.status_code == 405
+        assert rd.joinpath("stdout.log").read_text(encoding="utf-8") == "out"
+
+    @settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+    @given(content=st.binary(max_size=4096), log_name=st.sampled_from(_LOG_NAMES))
+    def test_pbt_any_bytes_are_returned_unchanged(
+        self, mocker: "MockerFixture", tmp_path: Path, content: bytes, log_name: str
+    ) -> None:
+        from uuid import uuid4
+
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = str(uuid4())
+        _create_run_dir_with_log(tmp_path, run_id, log_name, content)
+
+        res = client.get(f"/runs/{run_id}/logs/{log_name}")
+
+        assert res.status_code == 200
+        assert res.headers["content-length"] == str(len(content))
+        assert res.content == content
+
+    @pytest.mark.parametrize("log_name", _LOG_NAMES)
+    def test_with_auth_enabled_no_token_returns_401(self, auth_env: tuple[TestClient, Path], log_name: str) -> None:
+        client, run_dir = auth_env
+        run_id = "aabbccdd-0000-0000-0000-00000000e00b"
+        create_run_dir(run_dir, run_id, username="test-user", stdout_content="out", stderr_content="err")
+
+        res = client.get(f"/runs/{run_id}/logs/{log_name}")
+
+        assert res.status_code == 401
+        assert "out" not in res.text
+        assert "err" not in res.text
+
+    @pytest.mark.parametrize("log_name", _LOG_NAMES)
+    def test_with_auth_enabled_owner_gets_the_log(self, auth_env: tuple[TestClient, Path], log_name: str) -> None:
+        client, run_dir = auth_env
+        token = _get_auth_token(client)
+        run_id = "aabbccdd-0000-0000-0000-00000000e00c"
+        create_run_dir(run_dir, run_id, username="test-user", stdout_content="owner log", stderr_content="owner log")
+
+        res = client.get(f"/runs/{run_id}/logs/{log_name}", headers={"Authorization": f"Bearer {token}"})
+
+        assert (res.status_code, res.text) == (200, "owner log")
+
+    @pytest.mark.parametrize("log_name", _LOG_NAMES)
+    def test_with_auth_enabled_other_user_gets_403(self, auth_env: tuple[TestClient, Path], log_name: str) -> None:
+        client, run_dir = auth_env
+        token = _get_auth_token(client)
+        run_id = "aabbccdd-0000-0000-0000-00000000e00d"
+        create_run_dir(run_dir, run_id, username="other-user", stdout_content="private", stderr_content="private")
+
+        res = client.get(f"/runs/{run_id}/logs/{log_name}", headers={"Authorization": f"Bearer {token}"})
+
+        assert res.status_code == 403
+        assert "private" not in res.text
+
+
+# === OpenAPI document ===
+
+
+class TestOpenApiDocument:
+    def test_optional_fields_do_not_offer_null(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        client = create_test_client(mocker, tmp_path)
+
+        res = client.get("/openapi.json")
+
+        assert res.status_code == 200
+        assert '"type":"null"' not in res.text.replace(" ", "")
+
+    def test_wes_response_fields_keep_their_wes_types(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        client = create_test_client(mocker, tmp_path)
+
+        schemas = client.get("/openapi.json").json()["components"]["schemas"]
+
+        assert schemas["RunListResponse"]["properties"]["next_page_token"]["type"] == "string"
+        assert schemas["RunLog"]["properties"]["outputs"]["type"] == "object"
+        assert schemas["RunLog"]["properties"]["task_logs_url"]["type"] == "string"
+        assert schemas["ServiceInfo"]["properties"]["default_workflow_engine_parameters"]["type"] == "array"
+        assert schemas["Log"]["properties"]["exit_code"]["type"] == "integer"
+
+    def test_post_runs_form_does_not_require_workflow_engine(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        client = create_test_client(mocker, tmp_path)
+
+        body = client.get("/openapi.json").json()["paths"]["/runs"]["post"]["requestBody"]["content"]
+        form = body["multipart/form-data"]["schema"]
+        json_schema = client.get("/openapi.json").json()["components"]["schemas"]["RunRequestJson"]
+
+        assert form["required"] == ["workflow_type", "workflow_type_version", "workflow_url"]
+        assert "workflow_engine" in form["properties"]
+        assert "workflow_engine" not in json_schema["required"]
+
+
+# === URL prefix ===
+
+
+class TestUrlPrefix:
+    @pytest.mark.parametrize("path", ["/service-info", "/ga4gh/wes/v1/service-info"])
+    def test_default_prefix_answers_with_and_without_prefix(
+        self, mocker: "MockerFixture", tmp_path: Path, path: str
+    ) -> None:
+        client = create_test_client(mocker, tmp_path)
+
+        res = client.get(path)
+
+        assert res.status_code == 200
+        assert "workflow_type_versions" in res.json()
+
+    @pytest.mark.parametrize("url_prefix", ["/sapporo/api", "/sapporo/api/", "sapporo/api"])
+    def test_custom_prefix_answers_with_and_without_prefix(
+        self, mocker: "MockerFixture", tmp_path: Path, url_prefix: str
+    ) -> None:
+        from sapporo.config import AppConfig
+
+        client = create_test_client(mocker, tmp_path, AppConfig(url_prefix=url_prefix))
+
+        assert client.get("/service-info").status_code == 200
+        assert client.get("/sapporo/api/service-info").status_code == 200
+        assert client.get("/ga4gh/wes/v1/service-info").status_code == 404
+
+    def test_empty_prefix_answers_only_without_prefix(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        from sapporo.config import AppConfig
+
+        client = create_test_client(mocker, tmp_path, AppConfig(url_prefix=""))
+
+        assert client.get("/service-info").status_code == 200
+        assert client.get("/ga4gh/wes/v1/service-info").status_code == 404
+
+    @pytest.mark.parametrize("path", ["/ga4gh/wes/v10/service-info", "/ga4gh/wes/v1x", "/ga4gh/wes/v1"])
+    def test_path_that_only_looks_like_the_prefix_returns_404(
+        self, mocker: "MockerFixture", tmp_path: Path, path: str
+    ) -> None:
+        client = create_test_client(mocker, tmp_path)
+
+        assert client.get(path).status_code == 404
+
+    @pytest.mark.parametrize("docs_path", ["/docs", "/ga4gh/wes/v1/docs"])
+    def test_swagger_ui_loads_the_openapi_document_under_the_prefix(
+        self, mocker: "MockerFixture", tmp_path: Path, docs_path: str
+    ) -> None:
+        client = create_test_client(mocker, tmp_path)
+
+        docs = client.get(docs_path)
+
+        assert docs.status_code == 200
+        assert "/ga4gh/wes/v1/openapi.json" in docs.text
+        assert client.get("/ga4gh/wes/v1/openapi.json").status_code == 200
+        assert client.get("/openapi.json").status_code == 200
+
+    def test_output_file_path_with_reserved_characters_is_served_under_the_prefix(
+        self, mocker: "MockerFixture", tmp_path: Path
+    ) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-00000000a002"
+        create_run_dir(tmp_path, run_id, output_files={"sub dir/a+b (1).txt": "content"})
+
+        res = client.get(f"/ga4gh/wes/v1/runs/{run_id}/outputs/sub%20dir/a%2Bb%20%281%29.txt")
+
+        assert res.status_code == 200
+        assert res.text == "content"
+
+    def test_creating_the_app_raises_no_deprecation_warning(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        import warnings
+
+        from fastapi.exceptions import FastAPIDeprecationWarning
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            warnings.simplefilter("error", FastAPIDeprecationWarning)
+            client = create_test_client(mocker, tmp_path)
+
+        assert client.get("/ga4gh/wes/v1/service-info").status_code == 200
+
+    def test_run_endpoints_answer_under_default_prefix(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-00000000a001"
+        create_run_dir(tmp_path, run_id, state="RUNNING")
+
+        res = client.get(f"/ga4gh/wes/v1/runs/{run_id}/status")
+
+        assert res.status_code == 200
+        assert res.json() == {"run_id": run_id, "state": "RUNNING"}
+
 
 # === GET /runs ===
 
@@ -223,11 +826,12 @@ class TestListRuns:
 
         res1 = client.get("/runs", params={"page_size": 2})
         body1 = res1.json()
-        assert body1["next_page_token"] is not None
+        assert body1["next_page_token"] != ""
 
         res2 = client.get("/runs", params={"page_size": 2, "page_token": body1["next_page_token"]})
         body2 = res2.json()
         assert len(body2["runs"]) == 1
+        assert body2["next_page_token"] == ""
 
         all_ids = {r["run_id"] for r in body1["runs"]} | {r["run_id"] for r in body2["runs"]}
         assert len(all_ids) == 3
@@ -297,6 +901,135 @@ class TestListRuns:
         assert runs[0]["run_id"] == rid1
 
 
+class TestListRunsIndex:
+    """GET /runs answers from the run index, and latest=true reads the run directories."""
+
+    @staticmethod
+    def _indexed_run(tmp_path: Path, run_id: str, state: str) -> Path:
+        from sapporo.database import add_run_db
+        from sapporo.factory import create_run_summary
+
+        rd = create_run_dir(tmp_path, run_id, state=state, start_time="2024-01-15T10:30:00Z")
+        add_run_db(create_run_summary(run_id))
+        return rd
+
+    @staticmethod
+    def _finish(rd: Path, state: str = "COMPLETE") -> None:
+        from sapporo.config import RUN_DIR_STRUCTURE
+
+        rd.joinpath(RUN_DIR_STRUCTURE["end_time"]).write_text("2024-01-15T10:35:00Z", encoding="utf-8")
+        rd.joinpath(RUN_DIR_STRUCTURE["state"]).write_text(state, encoding="utf-8")
+
+    def test_last_page_has_empty_next_page_token(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        client = create_test_client(mocker, tmp_path)
+
+        body = client.get("/runs").json()
+
+        assert body["next_page_token"] == ""
+
+    def test_running_run_has_no_end_time_key(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        self._indexed_run(tmp_path, "aabbccdd-0000-0000-0000-00000000b001", "RUNNING")
+
+        runs = client.get("/runs").json()["runs"]
+
+        assert runs == [
+            {
+                "run_id": "aabbccdd-0000-0000-0000-00000000b001",
+                "state": "RUNNING",
+                "start_time": "2024-01-15T10:30:00Z",
+                "tags": {},
+            }
+        ]
+
+    def test_default_returns_indexed_state(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        rd = self._indexed_run(tmp_path, "aabbccdd-0000-0000-0000-00000000b002", "RUNNING")
+        self._finish(rd)
+
+        runs = client.get("/runs").json()["runs"]
+
+        assert [r["state"] for r in runs] == ["RUNNING"]
+
+    def test_latest_true_returns_run_directory_state_and_updates_index(
+        self, mocker: "MockerFixture", tmp_path: Path
+    ) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        rd = self._indexed_run(tmp_path, "aabbccdd-0000-0000-0000-00000000b003", "RUNNING")
+        self._finish(rd)
+
+        latest = client.get("/runs", params={"latest": "true"}).json()["runs"]
+        indexed = client.get("/runs").json()["runs"]
+
+        assert [r["state"] for r in latest] == ["COMPLETE"]
+        assert indexed == latest
+        assert client.get("/service-info").json()["system_state_counts"]["COMPLETE"] == 1
+
+    def test_latest_true_with_state_filter_never_returns_another_state(
+        self, mocker: "MockerFixture", tmp_path: Path
+    ) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        rd = self._indexed_run(tmp_path, "aabbccdd-0000-0000-0000-00000000b004", "RUNNING")
+        self._indexed_run(tmp_path, "aabbccdd-0000-0000-0000-00000000b005", "RUNNING")
+        self._finish(rd)
+
+        body = client.get("/runs", params={"latest": "true", "state": "RUNNING"}).json()
+
+        assert [r["run_id"] for r in body["runs"]] == ["aabbccdd-0000-0000-0000-00000000b005"]
+        assert {r["state"] for r in body["runs"]} == {"RUNNING"}
+        assert body["total_runs"] == 1
+
+    @pytest.mark.parametrize("path", ["/runs/{run_id}", "/runs/{run_id}/status"])
+    def test_reading_a_run_by_id_updates_index(self, mocker: "MockerFixture", tmp_path: Path, path: str) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-00000000b006"
+        rd = self._indexed_run(tmp_path, run_id, "RUNNING")
+        self._finish(rd)
+
+        assert client.get(path.format(run_id=run_id)).json()["state"] == "COMPLETE"
+
+        counts = client.get("/service-info").json()["system_state_counts"]
+        assert (counts["RUNNING"], counts["COMPLETE"]) == (0, 1)
+        assert client.get("/runs", params={"state": "RUNNING"}).json()["runs"] == []
+        completed = client.get("/runs", params={"state": "COMPLETE"}).json()["runs"]
+        assert completed == [
+            {
+                "run_id": run_id,
+                "state": "COMPLETE",
+                "start_time": "2024-01-15T10:30:00Z",
+                "end_time": "2024-01-15T10:35:00Z",
+                "tags": {},
+            }
+        ]
+
+    def test_reading_a_run_by_id_indexes_a_run_that_overwrote_a_terminal_state(
+        self, mocker: "MockerFixture", tmp_path: Path
+    ) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-00000000b007"
+        rd = self._indexed_run(tmp_path, run_id, "SYSTEM_ERROR")
+        self._finish(rd)
+
+        client.get(f"/runs/{run_id}/status")
+
+        counts = client.get("/service-info").json()["system_state_counts"]
+        assert (counts["SYSTEM_ERROR"], counts["COMPLETE"]) == (0, 1)
+
+    def test_reading_a_run_by_id_succeeds_when_index_update_fails(
+        self, mocker: "MockerFixture", tmp_path: Path
+    ) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-00000000b008"
+        rd = self._indexed_run(tmp_path, run_id, "RUNNING")
+        self._finish(rd)
+        mocker.patch("sapporo.database.sync_run_db", side_effect=RuntimeError("index is broken"))
+
+        res = client.get(f"/runs/{run_id}/status")
+
+        assert res.status_code == 200
+        assert res.json()["state"] == "COMPLETE"
+
+
 # === POST /runs ===
 
 
@@ -333,6 +1066,71 @@ class TestRunWorkflow:
         client = _client_with_mock_run_tasks(mocker, tmp_path)
         res = _post_run_form(client, workflow_type="INVALID_TYPE")
         assert res.status_code == 400
+
+    @pytest.mark.parametrize("as_json", [False, True])
+    def test_without_workflow_engine_uses_default_engine_of_type(
+        self, mocker: "MockerFixture", tmp_path: Path, as_json: bool
+    ) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        request = {"workflow_type": "WDL", "workflow_type_version": "1.0", "workflow_url": "https://example.com/wf.wdl"}
+
+        res = client.post("/runs", json=request) if as_json else client.post("/runs", data=request)
+
+        assert res.status_code == 200
+        run_id = res.json()["run_id"]
+        assert client.get(f"/runs/{run_id}").json()["request"]["workflow_engine"] == "cromwell"
+        run_request = json.loads((tmp_path / run_id[:2] / run_id / "run_request.json").read_text(encoding="utf-8"))
+        assert run_request["workflow_engine"] == "cromwell"
+
+    def test_workflow_engine_version_without_workflow_engine_returns_400(
+        self, mocker: "MockerFixture", tmp_path: Path
+    ) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+
+        res = client.post(
+            "/runs",
+            data={
+                "workflow_type": "CWL",
+                "workflow_type_version": "v1.0",
+                "workflow_url": "https://example.com/wf.cwl",
+                "workflow_engine_version": "3.1",
+            },
+        )
+
+        assert res.status_code == 400
+        assert "workflow_engine" in res.json()["msg"]
+
+    def test_without_workflow_engine_and_without_default_engine_returns_400(
+        self, mocker: "MockerFixture", tmp_path: Path
+    ) -> None:
+        from sapporo.config import AppConfig
+
+        si_path = tmp_path / "service_info.json"
+        si_path.write_text(
+            json.dumps(
+                {
+                    "workflow_type_versions": {"CWL": {"workflow_type_version": ["v1.0"]}},
+                    "workflow_engine_versions": {"cwltool": {"workflow_engine_version": ["3.1"]}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        mocker.patch("sapporo.routers.post_run_task")
+        (tmp_path / "runs").mkdir()
+        client = create_test_client(mocker, tmp_path / "runs", AppConfig(service_info=si_path))
+
+        res = client.post(
+            "/runs",
+            data={
+                "workflow_type": "CWL",
+                "workflow_type_version": "v1.0",
+                "workflow_url": "https://example.com/wf.cwl",
+            },
+        )
+
+        assert res.status_code == 400
+        assert "workflow_engine" in res.json()["msg"]
+        assert not list((tmp_path / "runs").glob("*/*/run_request.json"))
 
     def test_json_body_with_dict_fields_returns_201(self, mocker: "MockerFixture", tmp_path: Path) -> None:
         client = _client_with_mock_run_tasks(mocker, tmp_path)
@@ -440,7 +1238,7 @@ class TestRunWorkflow:
 
 
 class TestGetRunLog:
-    def test_symlinked_log_is_returned_as_null(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+    def test_symlinked_log_is_left_out(self, mocker: "MockerFixture", tmp_path: Path) -> None:
         from sapporo.config import RUN_DIR_STRUCTURE
 
         client = _client_with_mock_run_tasks(mocker, tmp_path)
@@ -455,8 +1253,144 @@ class TestGetRunLog:
         res = client.get(f"/runs/{run_id}")
 
         assert res.status_code == 200
-        assert res.json()["run_log"]["stdout"] is None
-        assert res.json()["run_log"]["stderr"] == "err"
+        assert "stdout" not in res.json()["run_log"]
+        assert res.json()["run_log"]["stderr"].endswith(f"/runs/{run_id}/logs/stderr")
+        assert "secret" not in res.text
+
+    def test_stdout_and_stderr_are_urls_under_base_url(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        from sapporo.config import AppConfig
+
+        client = create_test_client(mocker, tmp_path, AppConfig(base_url="https://wes.example.org/api"))
+        run_id = "aabbccdd-0000-0000-0000-000000000710"
+        create_run_dir(tmp_path, run_id, stdout_content="engine output", stderr_content="engine error")
+
+        res = client.get(f"/runs/{run_id}")
+
+        assert res.status_code == 200
+        run_log = res.json()["run_log"]
+        assert run_log["stdout"] == f"https://wes.example.org/api/runs/{run_id}/logs/stdout"
+        assert run_log["stderr"] == f"https://wes.example.org/api/runs/{run_id}/logs/stderr"
+        assert "engine output" not in res.text
+        assert "engine error" not in res.text
+
+    @pytest.mark.parametrize("url_prefix", ["/ga4gh/wes/v1", "/sapporo/api", ""])
+    def test_stdout_and_stderr_urls_return_the_logs(
+        self, mocker: "MockerFixture", tmp_path: Path, url_prefix: str
+    ) -> None:
+        from sapporo.config import AppConfig
+
+        client = create_test_client(mocker, tmp_path, AppConfig(url_prefix=url_prefix))
+        run_id = "aabbccdd-0000-0000-0000-000000000711"
+        create_run_dir(tmp_path, run_id, stdout_content="engine output\n", stderr_content="engine error\n")
+
+        run_log = client.get(f"/runs/{run_id}").json()["run_log"]
+        stdout = client.get(urlsplit(run_log["stdout"]).path)
+        stderr = client.get(urlsplit(run_log["stderr"]).path)
+
+        assert urlsplit(run_log["stdout"]).path == f"{url_prefix}/runs/{run_id}/logs/stdout"
+        assert (stdout.status_code, stdout.text) == (200, "engine output\n")
+        assert (stderr.status_code, stderr.text) == (200, "engine error\n")
+
+    def test_run_without_log_files_has_no_stdout_and_stderr_keys(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-000000000712"
+        create_run_dir(tmp_path, run_id, state="QUEUED")
+
+        run_log = client.get(f"/runs/{run_id}").json()["run_log"]
+
+        assert "stdout" not in run_log
+        assert "stderr" not in run_log
+
+    def test_empty_log_file_has_url(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-000000000713"
+        create_run_dir(tmp_path, run_id, state="RUNNING", stdout_content="", stderr_content="")
+
+        run_log = client.get(f"/runs/{run_id}").json()["run_log"]
+
+        assert run_log["stdout"].endswith(f"/runs/{run_id}/logs/stdout")
+        assert run_log["stderr"].endswith(f"/runs/{run_id}/logs/stderr")
+
+    def test_running_run_has_no_key_for_a_field_without_value(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-000000000704"
+        create_run_dir(tmp_path, run_id, state="RUNNING", start_time="2024-01-15T10:30:00Z")
+
+        body = client.get(f"/runs/{run_id}").json()
+
+        assert set(body) == {"run_id", "request", "state", "run_log"}
+        assert body["run_log"] == {"start_time": "2024-01-15T10:30:00Z", "system_logs": []}
+        assert set(body["request"]) == {
+            "workflow_params",
+            "workflow_type",
+            "workflow_type_version",
+            "tags",
+            "workflow_engine",
+            "workflow_url",
+        }
+
+    def test_null_inside_workflow_params_is_kept(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        params = {"optional_input": None, "nested": {"a": None}, "items": [None, 1]}
+
+        run_id = _post_run_json(client, workflow_params=params).json()["run_id"]
+
+        assert client.get(f"/runs/{run_id}").json()["request"]["workflow_params"] == params
+
+    def test_outputs_is_object_keyed_by_file_path(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-000000000705"
+        url = f"http://localhost:1122/runs/{run_id}/outputs"
+        create_run_dir(
+            tmp_path,
+            run_id,
+            outputs_json=[
+                {"file_name": "hello.txt", "file_url": f"{url}/hello.txt"},
+                {"file_name": "qc/a b.html", "file_url": f"{url}/qc/a%20b.html"},
+            ],
+        )
+
+        body = client.get(f"/runs/{run_id}").json()
+
+        assert body["outputs"] == {
+            "hello.txt": {"class": "File", "location": f"{url}/hello.txt", "basename": "hello.txt"},
+            "qc/a b.html": {"class": "File", "location": f"{url}/qc/a%20b.html", "basename": "a b.html"},
+        }
+
+    def test_finished_run_without_output_files_has_empty_outputs(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-000000000706"
+        create_run_dir(tmp_path, run_id, outputs_json=[])
+
+        assert client.get(f"/runs/{run_id}").json()["outputs"] == {}
+
+    @pytest.mark.parametrize(
+        ("written", "expected"),
+        [
+            ("2024-01-15T10:35:00", "2024-01-15T10:35:00Z"),
+            ("2024-01-15T10:35:00Z", "2024-01-15T10:35:00Z"),
+            ("2024-01-15T19:35:00+09:00", "2024-01-15T19:35:00+09:00"),
+        ],
+    )
+    def test_times_always_have_utc_offset(
+        self, mocker: "MockerFixture", tmp_path: Path, written: str, expected: str
+    ) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-000000000707"
+        create_run_dir(tmp_path, run_id, start_time=written, end_time=written)
+
+        run_log = client.get(f"/runs/{run_id}").json()["run_log"]
+
+        assert (run_log["start_time"], run_log["end_time"]) == (expected, expected)
+
+    @pytest.mark.parametrize("run_id", ["does-not-exist", "1234", "aabbccdd-0000-0000-0000-00000000070g"])
+    def test_run_id_that_is_not_a_uuid_returns_404(self, mocker: "MockerFixture", tmp_path: Path, run_id: str) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+
+        res = client.get(f"/runs/{run_id}")
+
+        assert res.status_code == 404
+        assert res.json() == {"msg": f"Run ID {run_id} not found.", "status_code": 404}
 
     def test_existing_run_returns_200(self, mocker: "MockerFixture", tmp_path: Path) -> None:
         client = _client_with_mock_run_tasks(mocker, tmp_path)
@@ -508,16 +1442,62 @@ class TestGetRunStatus:
 
 
 class TestListTasks:
-    def test_returns_400_not_implemented(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+    def test_existing_run_returns_200_with_empty_task_logs(self, mocker: "MockerFixture", tmp_path: Path) -> None:
         client = _client_with_mock_run_tasks(mocker, tmp_path)
         run_id = "aabbccdd-0000-0000-0000-000000000901"
-        res = client.get(f"/runs/{run_id}/tasks")
-        assert res.status_code == 400
+        create_run_dir(tmp_path, run_id)
 
-    def test_get_task_returns_400_not_implemented(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        res = client.get(f"/runs/{run_id}/tasks", params={"page_size": 10, "page_token": "abc"})
+
+        assert res.status_code == 200
+        assert res.json() == {"task_logs": [], "next_page_token": ""}
+
+    @pytest.mark.parametrize("run_id", ["00000000-0000-0000-0000-ffffffffffff", "some-run-id"])
+    def test_nonexistent_run_returns_404(self, mocker: "MockerFixture", tmp_path: Path, run_id: str) -> None:
         client = _client_with_mock_run_tasks(mocker, tmp_path)
+
+        res = client.get(f"/runs/{run_id}/tasks")
+
+        assert res.status_code == 404
+        assert "Run ID" in res.json()["msg"]
+
+    def test_get_task_of_existing_run_returns_404_for_the_task(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-000000000902"
+        create_run_dir(tmp_path, run_id)
+
+        res = client.get(f"/runs/{run_id}/tasks/some-task-id")
+
+        assert res.status_code == 404
+        assert res.json() == {"msg": "Task ID some-task-id not found.", "status_code": 404}
+
+    def test_get_task_of_nonexistent_run_returns_404_for_the_run(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+
         res = client.get("/runs/some-run-id/tasks/some-task-id")
-        assert res.status_code == 400
+
+        assert res.status_code == 404
+        assert "Run ID" in res.json()["msg"]
+
+    @pytest.mark.parametrize("suffix", ["/tasks", "/tasks/some-task-id"])
+    def test_auth_enabled_without_token_returns_401(self, auth_env: tuple[TestClient, Path], suffix: str) -> None:
+        client, run_dir = auth_env
+        run_id = "aabbccdd-0000-0000-0000-000000000903"
+        create_run_dir(run_dir, run_id, username="test-user")
+
+        res = client.get(f"/runs/{run_id}{suffix}")
+
+        assert res.status_code == 401
+
+    def test_auth_enabled_other_users_run_returns_403(self, auth_env: tuple[TestClient, Path]) -> None:
+        client, run_dir = auth_env
+        run_id = "aabbccdd-0000-0000-0000-000000000904"
+        create_run_dir(run_dir, run_id, username="another-user")
+        headers = {"Authorization": f"Bearer {_get_auth_token(client)}"}
+
+        res = client.get(f"/runs/{run_id}/tasks", headers=headers)
+
+        assert res.status_code == 403
 
 
 # === POST /runs/{run_id}/cancel ===
@@ -672,13 +1652,26 @@ class TestGetRunOutputs:
 
         from sapporo.config import RUN_DIR_STRUCTURE
 
-        outputs_file = [{"file_name": "out.txt", "file_url": "http://localhost/out.txt"}]
+        outputs_file = [{"file_name": "sub/out.txt", "file_url": "http://localhost/sub/out.txt"}]
         rd.joinpath(RUN_DIR_STRUCTURE["outputs"]).write_text(json.dumps(outputs_file), encoding="utf-8")
 
         res = client.get(f"/runs/{run_id}/outputs")
         assert res.status_code == 200
-        body = res.json()
-        assert len(body["outputs"]) == 1
+        assert res.json() == {
+            "outputs": {
+                "sub/out.txt": {"class": "File", "location": "http://localhost/sub/out.txt", "basename": "out.txt"}
+            }
+        }
+
+    def test_list_without_outputs_json_returns_empty_object(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-000000001410"
+        create_run_dir(tmp_path, run_id, state="RUNNING")
+
+        res = client.get(f"/runs/{run_id}/outputs")
+
+        assert res.status_code == 200
+        assert res.json() == {"outputs": {}}
 
     def test_download_true_returns_zip_stream(self, mocker: "MockerFixture", tmp_path: Path) -> None:
         client = _client_with_mock_run_tasks(mocker, tmp_path)

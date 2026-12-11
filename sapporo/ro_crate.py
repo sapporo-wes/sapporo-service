@@ -9,7 +9,7 @@ import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 if TYPE_CHECKING:
     from sapporo.config import RunDirStructureKeys
@@ -22,6 +22,7 @@ from rocrate.model.computerlanguage import LANG_MAP, ComputerLanguage
 from rocrate.model.computerlanguage import get_lang as ro_crate_get_lang
 from rocrate.model.contextentity import ContextEntity
 from rocrate.model.creativework import CreativeWork
+from rocrate.model.entity import Entity
 from rocrate.model.file import File
 from rocrate.model.softwareapplication import SoftwareApplication
 from rocrate.rocrate import ROCrate
@@ -242,35 +243,25 @@ def _ensure_tz(timestamp: str | None) -> str | None:
 # === Base crate ===
 
 
+def _declare_profile(crate: ROCrate, profile_id: str, name: str, version: str) -> None:
+    """Add a profile to conformsTo of the Root Data Entity, together with the entity that describes it."""
+    crate.root_dataset.append_to("conformsTo", {"@id": profile_id}, compact=True)
+    crate.add(CreativeWork(crate, profile_id, properties={"name": name, "version": version}))
+
+
 def create_base_crate() -> ROCrate:
-    """Create a new RO-Crate with WRROC 0.5 profiles."""
+    """Create a new RO-Crate that declares RO-Crate 1.1 and Process Run Crate 0.5.
+
+    The workflow profiles require a main workflow, so add_workflow_entity() declares them.
+    """
     crate = ROCrate(init=False, gen_preview=False, version=RO_CRATE_VERSION)
 
     crate.metadata.extra_contexts.append(WFRUN_CONTEXT)
     crate.metadata.extra_contexts.append(SAPPORO_CONTEXT)
     crate.metadata.extra_terms = {"executedBy": f"{SAPPORO_CONTEXT}#executedBy"}
 
-    crate.root_dataset.append_to(
-        "conformsTo",
-        [
-            {"@id": PROCESS_RUN_PROFILE},
-            {"@id": WORKFLOW_RUN_PROFILE},
-            {"@id": WORKFLOW_PROFILE},
-        ],
-    )
-
-    for profile_id, name, version in [
-        (PROCESS_RUN_PROFILE, "Process Run Crate", "0.5"),
-        (WORKFLOW_RUN_PROFILE, "Workflow Run Crate", "0.5"),
-        (WORKFLOW_PROFILE, "Workflow RO-Crate", "1.0"),
-    ]:
-        crate.add(CreativeWork(crate, profile_id, properties={"name": name, "version": version}))
-
-    # Metadata File Descriptor conformsTo (RO-Crate 1.1 + Workflow RO-Crate 1.0)
-    crate.metadata["conformsTo"] = [
-        {"@id": RO_CRATE_PROFILE},
-        {"@id": WORKFLOW_PROFILE},
-    ]
+    _declare_profile(crate, PROCESS_RUN_PROFILE, "Process Run Crate", "0.5")
+    crate.metadata["conformsTo"] = {"@id": RO_CRATE_PROFILE}
 
     # Metadata File Descriptor license: CC0 (auto-generated metadata)
     cc0 = ContextEntity(
@@ -359,22 +350,62 @@ def resolve_workflow_language(crate: ROCrate, run_request: RunRequestForm) -> Co
 # === Entity builders ===
 
 
-def add_workflow_entity(crate: ROCrate, run_dir: Path, run_request: RunRequestForm) -> ComputationalWorkflow:
-    """Add a ComputationalWorkflow entity to the RO-Crate."""
-    wf_url = run_request.workflow_url
-    wf_url_parts = urlsplit(wf_url)
-    if wf_url_parts.scheme in ["http", "https"]:
-        wf_ins = ComputationalWorkflow(crate, wf_url)
-    else:
-        wf_file_path = resolve_within_run(run_dir.joinpath(RUN_DIR_STRUCTURE["exe_dir"], wf_url), run_dir)
-        if wf_file_path is None:
-            wf_ins = ComputationalWorkflow(crate, wf_url)
-        else:
-            wf_ins = ComputationalWorkflow(crate, wf_file_path, wf_file_path.relative_to(run_dir))
+def _http_url_path(url: str) -> str | None:
+    """Return the path component of an http or https URL, or None for any other string."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    return parts.path if parts.scheme in {"http", "https"} else None
 
+
+def _workflow_file(run_dir: Path, wf_url: str) -> Path | None:
+    """Return the regular file under exe/ that workflow_url names, or None.
+
+    None when nothing exists at the path, when it is a directory, or when it resolves outside the run directory.
+    """
+    try:
+        wf_file = resolve_within_run(run_dir.joinpath(RUN_DIR_STRUCTURE["exe_dir"], wf_url), run_dir)
+    except ValueError:
+        # A NUL character cannot be part of a path
+        return None
+    return wf_file if wf_file is not None and wf_file.is_file() else None
+
+
+def add_workflow_entity(crate: ROCrate, run_dir: Path, run_request: RunRequestForm) -> Entity:
+    """Add the entity that describes the workflow of the run.
+
+    Workflow RO-Crate requires the main workflow to be a file of the crate or a web resource. When
+    workflow_url is an http(s) URL or a file under exe/, the workflow becomes the main workflow and
+    the crate declares Workflow Run Crate and Workflow RO-Crate. Any other workflow_url (a file that
+    was not attached, or a name that a custom run.sh reads) becomes a contextual entity, and the
+    crate stays a Process Run Crate.
+    """
+    wf_url = run_request.workflow_url
+    url_path = _http_url_path(wf_url)
+    wf_file = None if url_path is not None else _workflow_file(run_dir, wf_url)
+
+    wf_ins: Entity
+    if url_path is not None:
+        wf_ins = ComputationalWorkflow(crate, wf_url, properties={"url": wf_url})
+    elif wf_file is not None:
+        wf_ins = ComputationalWorkflow(crate, wf_file, wf_file.relative_to(run_dir))
+    else:
+        wf_ins = ContextEntity(
+            crate,
+            f"#{quote(wf_url)}",
+            properties={"@type": ["SoftwareSourceCode", "ComputationalWorkflow"]},
+        )
     crate.add(wf_ins)
-    crate.mainEntity = wf_ins
-    wf_ins.lang = resolve_workflow_language(crate, run_request)
+
+    if isinstance(wf_ins, ComputationalWorkflow):
+        crate.mainEntity = wf_ins
+        _declare_profile(crate, WORKFLOW_RUN_PROFILE, "Workflow Run Crate", "0.5")
+        _declare_profile(crate, WORKFLOW_PROFILE, "Workflow RO-Crate", "1.0")
+        crate.metadata.append_to("conformsTo", {"@id": WORKFLOW_PROFILE})
+        wf_ins["encodingFormat"] = _WF_MIME_TYPE.get(run_request.workflow_type.upper(), "text/plain")
+
+    wf_ins["programmingLanguage"] = resolve_workflow_language(crate, run_request)
 
     # Bioschemas ComputationalWorkflow profile
     bioschemas_profile = CreativeWork(
@@ -385,19 +416,10 @@ def add_workflow_entity(crate: ROCrate, run_dir: Path, run_request: RunRequestFo
     crate.add(bioschemas_profile)
     wf_ins["conformsTo"] = {"@id": BIOSCHEMAS_COMPUTATIONAL_WORKFLOW}
 
-    # Extract workflow name from URL
-    wf_path = wf_url_parts.path or wf_url
-    wf_name = Path(wf_path).name or wf_url
-    wf_ins["name"] = wf_name
-
-    if wf_url_parts.scheme in ["http", "https"]:
-        wf_ins["url"] = wf_url
+    wf_ins["name"] = Path(wf_url if url_path is None else url_path).name or wf_url
 
     if run_request.workflow_type_version:
         wf_ins["version"] = run_request.workflow_type_version
-
-    mime_type = _WF_MIME_TYPE.get(run_request.workflow_type.upper(), "text/plain")
-    wf_ins["encodingFormat"] = mime_type
 
     return wf_ins
 
@@ -494,7 +516,7 @@ def _make_formal_parameter(
 
 def add_input_parameters(
     crate: ROCrate,
-    wf: ComputationalWorkflow,
+    wf: Entity,
     action: ContextEntity,
     run_dir: Path,
     run_request: RunRequestForm,
@@ -565,13 +587,13 @@ def add_input_parameters(
 
 def add_input_file_entities(
     crate: ROCrate,
-    wf: ComputationalWorkflow,
+    wf: Entity,
     action: ContextEntity,
     run_dir: Path,
     run_request: RunRequestForm,
 ) -> None:
     """Add input file entities from workflow_attachment."""
-    main_wf_id = crate.mainEntity["@id"]
+    main_wf_id = wf.id
 
     for attached_file in run_request.workflow_attachment:
         source = _attachment_source(run_dir, str(attached_file.filename))
@@ -632,7 +654,7 @@ outputs_adapter = TypeAdapter(list[FileObject])
 
 def add_output_file_entities(
     crate: ROCrate,
-    wf: ComputationalWorkflow,
+    wf: Entity,
     action: ContextEntity,
     run_dir: Path,
 ) -> None:
@@ -693,7 +715,7 @@ def add_log_file_entities(crate: ROCrate, action: ContextEntity, run_dir: Path) 
 
 def add_create_action(
     crate: ROCrate,
-    wf: ComputationalWorkflow,
+    wf: Entity,
     run_dir: Path,
     run_request: RunRequestForm,
     run_id: str,

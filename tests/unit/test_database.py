@@ -20,6 +20,8 @@ from sapporo.database import (
     count_runs_db,
     db_runs_to_run_summaries,
     get_session,
+    index_observed_state,
+    index_observed_summaries,
     init_db,
     list_old_runs_db,
     list_runs_db,
@@ -533,11 +535,16 @@ class TestListRunsDbPaginationSort:
 
     def test_list_runs_db_next_page_token_when_more_results(self) -> None:
         _, next_token = list_runs_db(page_size=2)
-        assert next_token is not None
+        assert next_token != ""
 
-    def test_list_runs_db_no_next_page_token_when_all_fit(self) -> None:
+    def test_list_runs_db_empty_next_page_token_when_all_fit(self) -> None:
         _, next_token = list_runs_db(page_size=100)
-        assert next_token is None
+        assert next_token == ""
+
+    def test_list_runs_db_empty_page_token_selects_first_page(self) -> None:
+        first_page, _ = list_runs_db(page_size=2)
+        with_empty_token, _ = list_runs_db(page_size=2, page_token="")
+        assert [r.run_id for r in with_empty_token] == [r.run_id for r in first_page]
 
 
 # === list_runs_db: cursor accuracy tests ===
@@ -553,8 +560,8 @@ class TestListRunsDbCursorAccuracy:
             assert len(runs) == 1
             collected_ids.append(runs[0].run_id)
         assert collected_ids == ["run-4", "run-3", "run-2", "run-1"]
-        # After all pages, token should be None (no more pages)
-        assert token is None
+        # After all pages, the token is empty (no more pages)
+        assert token == ""
 
     def test_page_size_1_asc_yields_correct_order(self) -> None:
         collected_ids: list[str] = []
@@ -567,7 +574,7 @@ class TestListRunsDbCursorAccuracy:
 
     def test_no_overlap_between_pages(self) -> None:
         runs1, token = list_runs_db(page_size=2)
-        assert token is not None
+        assert token != ""
         runs2, _ = list_runs_db(page_size=2, page_token=token)
 
         ids1 = {r.run_id for r in runs1}
@@ -576,13 +583,13 @@ class TestListRunsDbCursorAccuracy:
 
     def test_page_size_exact_count_no_next_token(self) -> None:
         _, token = list_runs_db(page_size=4)
-        assert token is None
+        assert token == ""
 
     def test_page_size_plus_one_has_next_token(self) -> None:
         # 4 runs exist, page_size=3 means 4 > 3, so next_page_token should exist
         runs, token = list_runs_db(page_size=3)
         assert len(runs) == 3
-        assert token is not None
+        assert token != ""
 
     def test_state_filter_with_page_size_1_full_scan(self) -> None:
         collected_ids: list[str] = []
@@ -592,7 +599,7 @@ class TestListRunsDbCursorAccuracy:
             if not runs:
                 break
             collected_ids.append(runs[0].run_id)
-            if token is None:
+            if token == "":
                 break
         assert set(collected_ids) == {"run-1", "run-3"}
 
@@ -1246,3 +1253,167 @@ def test_list_runs_db_tag_filter_matches_key_containing_dot(tmp_path: Path) -> N
     runs, _ = list_runs_db(page_size=10, tags=["org.key:v"])
 
     assert [run.run_id for run in runs] == ["dotted"]
+
+
+# === index_observed_state / index_observed_summaries ===
+
+
+def _write_state(run_dir: Path, run_id: str, state: str, end_time: str | None = None) -> None:
+    rd = run_dir.joinpath(run_id[:2], run_id)
+    if end_time is not None:
+        rd.joinpath(RUN_DIR_STRUCTURE["end_time"]).write_text(end_time, encoding="utf-8")
+    rd.joinpath(RUN_DIR_STRUCTURE["state"]).write_text(state, encoding="utf-8")
+
+
+def test_index_observed_state_refreshes_row_when_state_differs(mocker: "MockerFixture", tmp_path: Path) -> None:
+    mock_get_config(mocker, AppConfig(run_dir=tmp_path))
+    run_id = "aabbccdd-0000-0000-0000-000000000b01"
+    create_run_dir(tmp_path, run_id, state="RUNNING")
+    init_db()
+    _write_state(tmp_path, run_id, "COMPLETE", end_time="2024-01-15T10:35:00")
+
+    index_observed_state(run_id, State.COMPLETE)
+
+    run = _indexed_run(run_id)
+    assert run.state == State.COMPLETE
+    assert run.end_time is not None
+    assert run.end_time.replace(tzinfo=UTC) == datetime(2024, 1, 15, 10, 35, tzinfo=UTC)
+
+
+def test_index_observed_state_does_not_read_run_directory_when_state_matches(
+    mocker: "MockerFixture", tmp_path: Path
+) -> None:
+    mock_get_config(mocker, AppConfig(run_dir=tmp_path))
+    run_id = "aabbccdd-0000-0000-0000-000000000b02"
+    create_run_dir(tmp_path, run_id, state="RUNNING")
+    init_db()
+    sync = mocker.patch("sapporo.database.sync_run_db")
+
+    index_observed_state(run_id, State.RUNNING)
+
+    sync.assert_not_called()
+
+
+def test_index_observed_state_leaves_run_without_row_to_the_periodic_sync(
+    mocker: "MockerFixture", tmp_path: Path
+) -> None:
+    mock_get_config(mocker, AppConfig(run_dir=tmp_path))
+    init_db()
+    run_id = "aabbccdd-0000-0000-0000-000000000b03"
+    create_run_dir(tmp_path, run_id, state="RUNNING")
+    sync = mocker.patch("sapporo.database.sync_run_db")
+
+    index_observed_state(run_id, State.RUNNING)
+
+    sync.assert_not_called()
+    assert _indexed_run_ids() == set()
+
+
+def test_index_observed_state_reads_missing_state_as_unknown(mocker: "MockerFixture", tmp_path: Path) -> None:
+    mock_get_config(mocker, AppConfig(run_dir=tmp_path))
+    run_id = "aabbccdd-0000-0000-0000-000000000b04"
+    create_run_dir(tmp_path, run_id, state="RUNNING")
+    init_db()
+    _write_state(tmp_path, run_id, "not-a-state")
+
+    index_observed_state(run_id, None)
+
+    assert _indexed_run(run_id).state == State.UNKNOWN
+
+
+def test_index_observed_state_logs_and_does_not_raise_when_the_index_fails(
+    mocker: "MockerFixture", tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    mock_get_config(mocker, AppConfig(run_dir=tmp_path))
+    run_id = "aabbccdd-0000-0000-0000-000000000b05"
+    create_run_dir(tmp_path, run_id, state="RUNNING")
+    init_db()
+    mocker.patch("sapporo.database.sync_run_db", side_effect=RuntimeError("index is broken"))
+
+    with caplog.at_level("WARNING", logger="sapporo.database"):
+        index_observed_state(run_id, State.COMPLETE)
+
+    assert "index is broken" in caplog.text
+    assert _indexed_run(run_id).state == State.RUNNING
+
+
+def test_index_observed_summaries_writes_state_end_time_and_tags(mocker: "MockerFixture", tmp_path: Path) -> None:
+    mock_get_config(mocker, AppConfig(run_dir=tmp_path))
+    run_id = "aabbccdd-0000-0000-0000-000000000b06"
+    create_run_dir(tmp_path, run_id, state="RUNNING", username="alice")
+    init_db()
+
+    index_observed_summaries(
+        [RunSummary(run_id=run_id, state=State.COMPLETE, end_time="2024-01-15T10:35:00Z", tags={"k": "v"})]
+    )
+
+    run = _indexed_run(run_id)
+    assert (run.state, run.username, json.loads(run.tags)) == (State.COMPLETE, "alice", {"k": "v"})
+    assert run.end_time is not None
+
+
+def test_index_observed_summaries_skips_run_without_row_and_run_with_unparsable_end_time(
+    mocker: "MockerFixture", tmp_path: Path
+) -> None:
+    mock_get_config(mocker, AppConfig(run_dir=tmp_path))
+    broken = "aabbccdd-0000-0000-0000-000000000b07"
+    healthy = "aabbccdd-0000-0000-0000-000000000b08"
+    create_run_dir(tmp_path, broken, state="RUNNING")
+    create_run_dir(tmp_path, healthy, state="RUNNING")
+    init_db()
+
+    index_observed_summaries(
+        [
+            RunSummary(run_id="aabbccdd-0000-0000-0000-000000000b09", state=State.COMPLETE, tags={}),
+            RunSummary(run_id=broken, state=State.COMPLETE, end_time="garbage", tags={}),
+            RunSummary(run_id=healthy, state=State.COMPLETE, end_time="2024-01-15T10:35:00Z", tags={}),
+        ]
+    )
+
+    assert _indexed_run_ids() == {broken, healthy}
+    assert _indexed_run(broken).state == State.RUNNING
+    assert _indexed_run(healthy).state == State.COMPLETE
+
+
+def test_index_observed_summaries_does_not_raise_when_the_index_fails(
+    mocker: "MockerFixture", tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    mock_get_config(mocker, AppConfig(run_dir=tmp_path))
+    init_db()
+    mocker.patch("sapporo.database.get_session", side_effect=RuntimeError("index is broken"))
+
+    with caplog.at_level("WARNING", logger="sapporo.database"):
+        index_observed_summaries([RunSummary(run_id="x", state=State.COMPLETE, tags={})])
+
+    assert "index is broken" in caplog.text
+
+
+@settings(max_examples=15, deadline=None)
+@given(states=st.lists(st.sampled_from(list(State)), min_size=1, max_size=6))
+def test_index_observed_state_pbt_index_follows_every_observed_state(states: list[State]) -> None:
+    """Property: after sapporo observed a state of a run, the index holds that state."""
+    import tempfile
+    from unittest.mock import patch
+
+    import sapporo.database
+
+    run_id = "aabbccdd-0000-0000-0000-000000000b10"
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        config = AppConfig(run_dir=tmp_path)
+        sapporo.database.create_db_engine.cache_clear()
+        try:
+            with (
+                patch("sapporo.database.get_config", return_value=config),
+                patch("sapporo.run_io.get_config", return_value=config),
+            ):
+                create_run_dir(tmp_path, run_id, state="INITIALIZING")
+                init_db()
+                for state in states:
+                    _write_state(tmp_path, run_id, state.value)
+                    index_observed_state(run_id, state)
+                    assert _indexed_run(run_id).state == state
+                # The engine keeps the database file of the temporary directory open
+                sapporo.database.create_db_engine().dispose()
+        finally:
+            sapporo.database.create_db_engine.cache_clear()

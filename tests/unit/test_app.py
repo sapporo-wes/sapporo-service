@@ -411,6 +411,43 @@ class TestInitAppState:
 
         init_app_state()  # Should not raise
 
+    @pytest.mark.parametrize(
+        ("default_engines", "message"),
+        [
+            ({"NO_SUCH_TYPE": "cwltool"}, "workflow_type_versions"),
+            ({"CWL": "no-such-engine"}, "workflow_engine_versions"),
+        ],
+    )
+    def test_default_workflow_engines_with_unknown_name_raises_value_error(
+        self, mocker: "MockerFixture", tmp_path: Path, default_engines: dict[str, str], message: str
+    ) -> None:
+        import json
+
+        from sapporo.app import init_app_state
+        from sapporo.config import AppConfig
+        from sapporo.factory import create_service_info
+
+        si_path = tmp_path / "service_info_with_default_engines.json"
+        si_path.write_text(
+            json.dumps(
+                {
+                    "workflow_type_versions": {"CWL": {"workflow_type_version": ["v1.0"]}},
+                    "workflow_engine_versions": {"cwltool": {"workflow_engine_version": ["3.1"]}},
+                    "default_workflow_engines": default_engines,
+                }
+            ),
+            encoding="utf-8",
+        )
+        _setup_init_mocks_through_executable_wfs(mocker, tmp_path)
+        mocker.patch("sapporo.factory.get_config", return_value=AppConfig(run_dir=tmp_path, service_info=si_path))
+        create_service_info.cache_clear()
+        mocker.patch("sapporo.app.create_service_info", return_value=create_service_info())
+        mocker.patch("sapporo.app.get_auth_config", return_value=_make_auth_config())
+
+        with pytest.raises(ValueError, match="Service info file is invalid") as exc_info:
+            init_app_state()
+        assert message in str(exc_info.value.__cause__)
+
     @pytest.mark.parametrize("value", ["true", "1", "yes"])
     def test_insecure_idp_allowed_logs_warning(
         self, mocker: "MockerFixture", tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str
