@@ -117,11 +117,14 @@ curl -s $SAPPORO_ENDPOINT/runs/$RUN_ID/ro-crate | jq .
 
 ## Error handling
 
-On `EXECUTOR_ERROR` or `SYSTEM_ERROR`, check the run log:
+On `EXECUTOR_ERROR` or `SYSTEM_ERROR`, check the exit code and the standard error of the workflow engine:
 
 ```bash
-curl -s $SAPPORO_ENDPOINT/runs/$RUN_ID | jq '{exit_code: .run_log.exit_code, stderr: .run_log.stderr}'
+curl -s $SAPPORO_ENDPOINT/runs/$RUN_ID | jq .run_log.exit_code
+curl -s $SAPPORO_ENDPOINT/runs/$RUN_ID/logs/stderr
 ```
+
+`run_log.stdout` and `run_log.stderr` of `GET /runs/{run_id}` are the URLs of the logs, not their content.
 
 API errors (4xx/5xx) return `{"msg": "...", "status_code": N}`. Common ones:
 

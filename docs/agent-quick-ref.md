@@ -42,7 +42,8 @@ curl -s -o file.txt "$SAPPORO_ENDPOINT/runs/$RUN_ID/outputs/file.txt"      # sin
 ## On error
 
 ```bash
-curl -s $SAPPORO_ENDPOINT/runs/$RUN_ID | jq '{exit_code: .run_log.exit_code, stderr: .run_log.stderr}'
+curl -s $SAPPORO_ENDPOINT/runs/$RUN_ID | jq .run_log.exit_code   # exit code of the workflow engine
+curl -s $SAPPORO_ENDPOINT/runs/$RUN_ID/logs/stderr               # standard error as plain text (stdout: /logs/stdout)
 ```
 
 ## Engine / type table

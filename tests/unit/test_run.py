@@ -2447,3 +2447,93 @@ def test_reconcile_runs_indexes_system_error(mocker: "MockerFixture", tmp_path: 
     reconcile_runs()
 
     assert _indexed_state(run_id) == State.SYSTEM_ERROR
+
+
+# === run_log_stream ===
+
+
+def _run_dir_with_stdout(mocker: "MockerFixture", tmp_path: Path, run_id: str, content: bytes) -> Path:
+    mock_get_config(mocker, AppConfig(run_dir=tmp_path))
+    rd = create_run_dir(tmp_path, run_id, state="RUNNING")
+    log = rd / RUN_DIR_STRUCTURE["stdout"]
+    log.write_bytes(content)
+    return log
+
+
+def test_run_log_stream_returns_content_and_size(mocker: "MockerFixture", tmp_path: Path) -> None:
+    from sapporo.run import run_log_stream
+
+    run_id = "aabbccdd-0000-0000-0000-00000000f101"
+    _run_dir_with_stdout(mocker, tmp_path, run_id, b"line 1\nline 2\n")
+
+    stream, size = run_log_stream(run_id, "stdout")
+
+    assert size == 14
+    assert b"".join(stream) == b"line 1\nline 2\n"
+
+
+def test_run_log_stream_stops_at_the_size_of_the_call_when_the_log_grows(
+    mocker: "MockerFixture", tmp_path: Path
+) -> None:
+    from sapporo.run import run_log_stream
+
+    run_id = "aabbccdd-0000-0000-0000-00000000f102"
+    log = _run_dir_with_stdout(mocker, tmp_path, run_id, b"written before the request\n")
+
+    stream, size = run_log_stream(run_id, "stdout")
+    with log.open("ab") as f:
+        f.write(b"written after the request\n" * 10000)
+
+    assert size == len(b"written before the request\n")
+    assert b"".join(stream) == b"written before the request\n"
+
+
+def test_run_log_stream_ends_early_when_the_log_is_truncated(mocker: "MockerFixture", tmp_path: Path) -> None:
+    from sapporo.run import run_log_stream
+
+    run_id = "aabbccdd-0000-0000-0000-00000000f103"
+    log = _run_dir_with_stdout(mocker, tmp_path, run_id, b"0123456789")
+
+    stream, size = run_log_stream(run_id, "stdout")
+    log.write_bytes(b"01234")
+
+    assert size == 10
+    assert b"".join(stream) == b"01234"
+
+
+def test_run_log_stream_closes_the_file_after_the_last_chunk(mocker: "MockerFixture", tmp_path: Path) -> None:
+    from sapporo.run import run_log_stream
+    from sapporo.utils import open_run_file as real_open_run_file
+
+    run_id = "aabbccdd-0000-0000-0000-00000000f104"
+    _run_dir_with_stdout(mocker, tmp_path, run_id, b"content")
+    opened: list[Any] = []
+
+    def recording_open_run_file(*args: Any, **kwargs: Any) -> Any:
+        f = real_open_run_file(*args, **kwargs)
+        opened.append(f)
+        return f
+
+    mocker.patch("sapporo.run.open_run_file", side_effect=recording_open_run_file)
+
+    stream, _ = run_log_stream(run_id, "stdout")
+    assert [f.closed for f in opened] == [False]
+    list(stream)
+
+    assert [f.closed for f in opened] == [True]
+
+
+@pytest.mark.parametrize("key", ["stdout", "stderr"])
+def test_run_log_stream_without_log_file_raises_404(mocker: "MockerFixture", tmp_path: Path, key: str) -> None:
+    from fastapi import HTTPException
+
+    from sapporo.run import run_log_stream
+
+    mock_get_config(mocker, AppConfig(run_dir=tmp_path))
+    run_id = "aabbccdd-0000-0000-0000-00000000f105"
+    create_run_dir(tmp_path, run_id, state="QUEUED")
+
+    with pytest.raises(HTTPException) as exc_info:
+        run_log_stream(run_id, key)  # type: ignore[arg-type]
+
+    assert exc_info.value.status_code == 404

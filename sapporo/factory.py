@@ -1,7 +1,7 @@
 import json
 from functools import cache
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import TypeAdapter
 
@@ -22,7 +22,7 @@ from sapporo.schemas import (
     WorkflowEngineVersion,
     WorkflowTypeVersion,
 )
-from sapporo.utils import normalize_time_str, now_str, sapporo_version
+from sapporo.utils import normalize_time_str, now_str, open_run_file, sapporo_version
 
 
 @cache
@@ -122,6 +122,20 @@ def _read_outputs(run_id: str) -> dict[str, OutputObject] | None:
     return result
 
 
+def _log_url(run_id: str, key: Literal["stdout", "stderr"]) -> str | None:
+    """Return the URL of the endpoint that serves stdout.log or stderr.log of a run.
+
+    None when the run directory has no such log, so that the URL of a response can be fetched.
+    """
+    from sapporo.run_io import resolve_content_path
+
+    f = open_run_file(resolve_content_path(run_id, key), binary=True)
+    if f is None:
+        return None
+    f.close()
+    return f"{get_config().base_url}/runs/{run_id}/logs/{key}"
+
+
 def _read_system_logs(run_id: str) -> list[str] | None:
     """Read system_logs.json as a list of strings.
 
@@ -162,8 +176,6 @@ def create_log(run_id: str) -> Log:
     cmd: list[str] | None = read_file(run_id, "cmd")
     start_time = _read_time(run_id, "start_time")
     end_time = _read_time(run_id, "end_time")
-    stdout: str | None = read_file(run_id, "stdout")
-    stderr: str | None = read_file(run_id, "stderr")
     exit_code: int | None = read_file(run_id, "exit_code")
     system_logs = _read_system_logs(run_id)
 
@@ -172,8 +184,8 @@ def create_log(run_id: str) -> Log:
         cmd=cmd,
         start_time=start_time,
         end_time=end_time,
-        stdout=stdout,
-        stderr=stderr,
+        stdout=_log_url(run_id, "stdout"),
+        stderr=_log_url(run_id, "stderr"),
         exit_code=exit_code,
         system_logs=system_logs,
     )

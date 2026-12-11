@@ -358,6 +358,68 @@ def test_create_run_summary_returns_times_with_utc_offset(
     assert (log.start_time, log.end_time) == (expected, expected)
 
 
+# === stdout and stderr of a run ===
+
+
+def test_create_log_returns_urls_of_the_log_endpoints(mocker: "MockerFixture", tmp_path: Path) -> None:
+    from sapporo.config import AppConfig
+    from sapporo.factory import create_log
+
+    from .conftest import create_run_dir
+
+    mock_get_config(mocker, AppConfig(run_dir=tmp_path, base_url="https://wes.example.org/api"))
+    run_id = "aabbccdd-0000-0000-0000-00000000c010"
+    create_run_dir(tmp_path, run_id, stdout_content="out", stderr_content="err")
+
+    log = create_log(run_id)
+
+    assert log.stdout == f"https://wes.example.org/api/runs/{run_id}/logs/stdout"
+    assert log.stderr == f"https://wes.example.org/api/runs/{run_id}/logs/stderr"
+
+
+@pytest.mark.parametrize(
+    ("stdout_content", "stderr_content", "has_stdout", "has_stderr"),
+    [(None, None, False, False), ("out", None, True, False), (None, "err", False, True), ("", "", True, True)],
+)
+def test_create_log_has_a_url_only_for_a_log_file_that_exists(
+    mocker: "MockerFixture",
+    tmp_path: Path,
+    stdout_content: str | None,
+    stderr_content: str | None,
+    has_stdout: bool,
+    has_stderr: bool,
+) -> None:
+    from sapporo.config import AppConfig
+    from sapporo.factory import create_log
+
+    from .conftest import create_run_dir
+
+    mock_get_config(mocker, AppConfig(run_dir=tmp_path))
+    run_id = "aabbccdd-0000-0000-0000-00000000c011"
+    create_run_dir(tmp_path, run_id, stdout_content=stdout_content, stderr_content=stderr_content)
+
+    log = create_log(run_id)
+
+    assert (log.stdout is not None, log.stderr is not None) == (has_stdout, has_stderr)
+
+
+def test_create_log_has_no_url_for_a_directory_in_place_of_a_log(mocker: "MockerFixture", tmp_path: Path) -> None:
+    from sapporo.config import AppConfig
+    from sapporo.factory import create_log
+
+    from .conftest import create_run_dir
+
+    mock_get_config(mocker, AppConfig(run_dir=tmp_path))
+    run_id = "aabbccdd-0000-0000-0000-00000000c012"
+    rd = create_run_dir(tmp_path, run_id, stderr_content="err")
+    rd.joinpath(RUN_DIR_STRUCTURE["stdout"]).mkdir()
+
+    log = create_log(run_id)
+
+    assert log.stdout is None
+    assert log.stderr is not None
+
+
 # === system logs of a run ===
 
 

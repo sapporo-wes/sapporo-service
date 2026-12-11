@@ -1647,8 +1647,9 @@ paths:
         - `outputs` has one entry for each output file. The key is the path of the
         file relative to the outputs directory.
 
-        - `run_log.stdout` and `run_log.stderr` hold the content of the logs, not
-        URLs.'
+        - `run_log.stdout` and `run_log.stderr` are the URLs of `GET /runs/{run_id}/logs/stdout`
+        and `GET /runs/{run_id}/logs/stderr`. A log that the run has not written has
+        no key.'
       operationId: get_run_log_runs__run_id__get
       parameters:
       - in: path
@@ -1760,6 +1761,130 @@ paths:
       summary: CancelRun
       tags:
       - GA4GH WES
+  /runs/{run_id}/logs/stderr:
+    get:
+      description: '**sapporo-wes-2.2.0 extension:** Get the standard error of the
+        workflow engine as plain text. `run_log.stderr` of `GET /runs/{run_id}` is
+        the URL of this endpoint. For a running run, the response is the log up to
+        the time of the request. Returns 404 when the run has not written the log.'
+      operationId: get_run_stderr_runs__run_id__logs_stderr_get
+      parameters:
+      - in: path
+        name: run_id
+        required: true
+        schema:
+          title: Run Id
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+            text/plain:
+              schema:
+                type: string
+          description: The log as plain text
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+          description: The request is malformed.
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+          description: The request is unauthorized.
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+          description: The requester is not authorized to perform this action.
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+          description: The requested workflow run not found.
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+        '500':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+          description: An unexpected error occurred.
+      summary: DownloadRunStderr
+      tags:
+      - sapporo Extension
+  /runs/{run_id}/logs/stdout:
+    get:
+      description: '**sapporo-wes-2.2.0 extension:** Get the standard output of the
+        workflow engine as plain text. `run_log.stdout` of `GET /runs/{run_id}` is
+        the URL of this endpoint. For a running run, the response is the log up to
+        the time of the request. Returns 404 when the run has not written the log.'
+      operationId: get_run_stdout_runs__run_id__logs_stdout_get
+      parameters:
+      - in: path
+        name: run_id
+        required: true
+        schema:
+          title: Run Id
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+            text/plain:
+              schema:
+                type: string
+          description: The log as plain text
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+          description: The request is malformed.
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+          description: The request is unauthorized.
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+          description: The requester is not authorized to perform this action.
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+          description: The requested workflow run not found.
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+        '500':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+          description: An unexpected error occurred.
+      summary: DownloadRunStdout
+      tags:
+      - sapporo Extension
   /runs/{run_id}/outputs:
     get:
       description: '**sapporo-wes-2.2.0 extension:** List the output files of a run.

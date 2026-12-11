@@ -37,6 +37,21 @@ WES defines `outputs` as an object and does not define its content. sapporo retu
 
 `location` is the URL of `GET /runs/{run_id}/outputs/{path}` for that file, so a client can download the file from it. `GET /runs/{run_id}/outputs` returns the same object.
 
+### `Log.stdout` and `Log.stderr`
+
+WES defines `stdout` and `stderr` of `run_log` as URLs, and does not define the endpoints behind them. sapporo returns the URLs of two sapporo endpoints:
+
+```json
+{
+  "run_log": {
+    "stdout": "http://localhost:1122/ga4gh/wes/v1/runs/29109b85-7935-4e13-8773-9def402c7775/logs/stdout",
+    "stderr": "http://localhost:1122/ga4gh/wes/v1/runs/29109b85-7935-4e13-8773-9def402c7775/logs/stderr"
+  }
+}
+```
+
+`GET /runs/{run_id}/logs/stdout` and `GET /runs/{run_id}/logs/stderr` return the content of `stdout.log` and `stderr.log` of the run directory as `text/plain`. For a running run, the response is the log up to the time of the request. The endpoints accept the same token as `GET /runs/{run_id}`. If the run directory has no log file, `run_log` has no key for that log, and the endpoint returns 404.
+
 ### `ServiceInfo.default_workflow_engine_parameters`
 
 WES defines a flat array of parameters and does not say which engine a parameter belongs to. One sapporo instance serves several engines, so sapporo adds `workflow_engine` to each item:
@@ -117,7 +132,6 @@ Query parameters of `GET /runs`. sapporo combines all filters with AND:
 
 | Item | Behavior |
 |---|---|
-| `run_log.stdout`, `run_log.stderr` | WES defines these fields as URLs. sapporo returns the content of `stdout.log` and `stderr.log`, so `GET /runs/{run_id}` carries the whole log |
 | `GET /runs` | The response comes from the run index, and the index can be behind the run directory (see [Architecture - SQLite Index](architecture.md#sqlite-index)). To read the current state of a run, use `GET /runs/{run_id}` or `GET /runs/{run_id}/status`, or pass `latest=true` |
 | `system_state_counts` | sapporo counts the runs in the run index. If the request has a valid token, sapporo counts only the runs of that user |
 
@@ -130,6 +144,7 @@ Query parameters of `GET /runs`. sapporo combines all filters with AND:
 | `/executable-workflows` | `GET` | List the workflows that the service can execute |
 | `/runs/{run_id}/outputs` | `GET` | List the output files. With `download=true`, download them as a ZIP file. `name` sets the name of the ZIP file and of its root directory |
 | `/runs/{run_id}/outputs/{path}` | `GET` | Download one output file |
+| `/runs/{run_id}/logs/stdout`, `/runs/{run_id}/logs/stderr` | `GET` | Download the standard output or the standard error of the workflow engine as plain text |
 | `/runs/{run_id}/ro-crate` | `GET` | Download the RO-Crate metadata. With `download=true`, download the whole crate as a ZIP file |
 | `/token` | `POST` | Authenticate and get a JSON Web Token (JWT) |
 | `/me` | `GET` | Return the user of the token |
@@ -144,6 +159,7 @@ sapporo-service 2.5.0 implements sapporo-wes 2.2.0. These changes align the resp
 |---|---|---|
 | `RunLog.outputs` and `outputs` of `GET /runs/{run_id}/outputs` | Array of `{"file_name": ..., "file_url": ...}` | Object. The key is the file path, and the value has `class`, `location` and `basename` |
 | `ServiceInfo.default_workflow_engine_parameters` | Object with one array for each engine name | Array. Each item has `workflow_engine` |
+| `run_log.stdout`, `run_log.stderr` | The content of the logs | The URLs of `GET /runs/{run_id}/logs/stdout` and `GET /runs/{run_id}/logs/stderr` |
 | Optional field without a value | `null` | The key is absent |
 | `next_page_token` on the last page | `null` | `""` |
 | `GET /runs/{run_id}/tasks` | 400 | 200 with an empty `task_logs` |

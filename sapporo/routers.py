@@ -49,6 +49,7 @@ from sapporo.run import (
     resolve_output_file,
     resolve_run_dir,
     ro_crate_zip_stream,
+    run_log_stream,
 )
 from sapporo.schemas import (
     BulkDeleteResponse,
@@ -346,7 +347,7 @@ async def _prepare_run(request: Request, run_id: str, username: str | None) -> R
 
 - Always check the contents of the run dir and return the latest state of the run.
 - `outputs` has one entry for each output file. The key is the path of the file relative to the outputs directory.
-- `run_log.stdout` and `run_log.stderr` hold the content of the logs, not URLs.
+- `run_log.stdout` and `run_log.stderr` are the URLs of `GET /runs/{{run_id}}/logs/stdout` and `GET /runs/{{run_id}}/logs/stderr`. A log that the run has not written has no key.
 """,
     response_model=RunLog,
     response_model_exclude_none=True,
@@ -620,6 +621,59 @@ async def get_run_outputs(
     username = await resolve_username(token)
     validate_run_id(run_id, username)
     return FileResponse(resolve_output_file(run_id, path))
+
+
+_LOG_RESPONSES: dict[int | str, dict[str, object]] = {
+    200: {
+        "description": "The log as plain text",
+        "content": {"text/plain": {"schema": {"type": "string"}}},
+    }
+}
+
+
+def _log_description(stream_name: str, field: str) -> str:
+    return (
+        f"{_EXT} Get the {stream_name} of the workflow engine as plain text. `run_log.{field}` of "
+        "`GET /runs/{run_id}` is the URL of this endpoint. For a running run, the response is the log up to "
+        "the time of the request. Returns 404 when the run has not written the log."
+    )
+
+
+async def _run_log_response(run_id: str, key: Literal["stdout", "stderr"], token: str | None) -> StreamingResponse:
+    username = await resolve_username(token)
+    validate_run_id(run_id, username)
+    stream, content_length = await asyncio.to_thread(run_log_stream, run_id, key)
+    return StreamingResponse(stream, media_type="text/plain", headers={"Content-Length": str(content_length)})
+
+
+@router.get(
+    "/runs/{run_id}/logs/stdout",
+    tags=[TAG_EXT],
+    summary="DownloadRunStdout",
+    description=_log_description("standard output", "stdout"),
+    response_model=None,
+    responses=_LOG_RESPONSES,
+)
+async def get_run_stdout(
+    run_id: str,
+    token: str | None = auth_depends_factory(),
+) -> StreamingResponse:
+    return await _run_log_response(run_id, "stdout", token)
+
+
+@router.get(
+    "/runs/{run_id}/logs/stderr",
+    tags=[TAG_EXT],
+    summary="DownloadRunStderr",
+    description=_log_description("standard error", "stderr"),
+    response_model=None,
+    responses=_LOG_RESPONSES,
+)
+async def get_run_stderr(
+    run_id: str,
+    token: str | None = auth_depends_factory(),
+) -> StreamingResponse:
+    return await _run_log_response(run_id, "stderr", token)
 
 
 @router.get(

@@ -87,7 +87,7 @@ Priority: CLI arguments > Environment variables > Default values.
 
 `--url-prefix` is the path under which sapporo serves the API. The default is `/ga4gh/wes/v1`, the default path of the WES specification. sapporo answers a request with the prefix and the same request without the prefix: with the default, `/ga4gh/wes/v1/service-info` and `/service-info` return the same response.
 
-The prefix is part of the default `--base-url`, so the download URLs of the output files and the server URL in the OpenAPI document include it. The Swagger UI at `/docs` also loads the OpenAPI document from a URL under the prefix.
+The prefix is part of the default `--base-url`, so the download URLs of the output files, the URLs of the logs in `run_log` and the server URL in the OpenAPI document include it. The Swagger UI at `/docs` also loads the OpenAPI document from a URL under the prefix.
 
 If a reverse proxy serves sapporo under another path, set `--url-prefix` to that path. This works whether the proxy removes the path before it forwards a request or keeps it. Also set `--base-url` to the URL that clients use, so that clients can reach the download URLs. To serve the API without a prefix only, set `--url-prefix` to an empty string.
 

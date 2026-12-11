@@ -7,12 +7,12 @@ import shutil
 import signal
 import time
 import traceback
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path, PurePosixPath
 from subprocess import Popen
 from threading import Thread
-from typing import Any
+from typing import IO, Any, Literal
 from urllib import parse
 
 import httpx
@@ -618,6 +618,41 @@ def outputs_zip_stream(run_id: str, name: str | None = None) -> tuple[Iterable[b
     zs = ZipStream(sized=True)
     _add_tree_within_run(zs, outputs_dir, PurePosixPath(base_dir_name), resolve_run_dir(run_id))
     return iter(zs), len(zs)
+
+
+LOG_CHUNK_SIZE = 64 * 1024
+
+
+def _read_up_to(f: IO[bytes], size: int) -> Iterator[bytes]:
+    """Yield at most size bytes of f in chunks, then close f."""
+    try:
+        remaining = size
+        while remaining > 0:
+            chunk = f.read(min(LOG_CHUNK_SIZE, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
+    finally:
+        f.close()
+
+
+def run_log_stream(run_id: str, key: Literal["stdout", "stderr"]) -> tuple[Iterator[bytes], int]:
+    """Return the content of stdout.log or stderr.log as a stream, and its size.
+
+    The engine appends to the log while the run is running. The stream ends at the size that the
+    file has when this function is called, so that the body is not longer than the Content-Length
+    that is sent before it.
+    """
+    f = open_run_file(resolve_content_path(run_id, key), binary=True)
+    if f is None:
+        raise_not_found("Log", key)
+    try:
+        size = os.fstat(f.fileno()).st_size
+    except OSError:
+        f.close()
+        raise
+    return _read_up_to(f, size), size
 
 
 _DATA_ENTITY_TYPES = frozenset({"File", "Dataset"})

@@ -5,6 +5,7 @@ import os
 from collections.abc import Generator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import pytest
 from fastapi.testclient import TestClient
@@ -420,6 +421,225 @@ class TestWesConformance:
         assert wes_schema_errors("RunStatus", client.get(f"/runs/{run_id}/status").json()) == []
         assert [run["run_id"] for run in run_list["runs"]] == [run_id]
         assert wes_schema_errors("RunListResponse", run_list) == []
+
+
+# === GET /runs/{run_id}/logs/stdout and /logs/stderr ===
+
+_LOG_NAMES = ["stdout", "stderr"]
+
+
+def _create_run_dir_with_log(
+    tmp_path: Path, run_id: str, log_name: str, content: bytes, state: str = "COMPLETE"
+) -> Path:
+    from sapporo.config import RUN_DIR_STRUCTURE
+
+    rd = create_run_dir(tmp_path, run_id, state=state)
+    rd.joinpath(RUN_DIR_STRUCTURE[log_name]).write_bytes(content)
+    return rd
+
+
+class TestGetRunLogFile:
+    @pytest.mark.parametrize("log_name", _LOG_NAMES)
+    def test_returns_log_as_plain_text_without_change(
+        self, mocker: "MockerFixture", tmp_path: Path, log_name: str
+    ) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-00000000e001"
+        content = b"\n  first line\nsecond line\n\n"
+        _create_run_dir_with_log(tmp_path, run_id, log_name, content)
+
+        res = client.get(f"/runs/{run_id}/logs/{log_name}")
+
+        assert res.status_code == 200
+        assert res.headers["content-type"] == "text/plain; charset=utf-8"
+        assert res.headers["content-length"] == str(len(content))
+        assert res.content == content
+
+    def test_stdout_and_stderr_are_not_mixed_up(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-00000000e002"
+        create_run_dir(tmp_path, run_id, stdout_content="to stdout", stderr_content="to stderr")
+
+        assert client.get(f"/runs/{run_id}/logs/stdout").text == "to stdout"
+        assert client.get(f"/runs/{run_id}/logs/stderr").text == "to stderr"
+
+    @pytest.mark.parametrize("log_name", _LOG_NAMES)
+    def test_empty_log_returns_200_with_empty_body(
+        self, mocker: "MockerFixture", tmp_path: Path, log_name: str
+    ) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-00000000e003"
+        _create_run_dir_with_log(tmp_path, run_id, log_name, b"", state="RUNNING")
+
+        res = client.get(f"/runs/{run_id}/logs/{log_name}")
+
+        assert res.status_code == 200
+        assert res.headers["content-length"] == "0"
+        assert res.content == b""
+
+    def test_bytes_that_are_not_utf8_are_returned_as_they_are(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-00000000e004"
+        content = b"ok \xff\xfe end\x00\r\n"
+        _create_run_dir_with_log(tmp_path, run_id, "stderr", content)
+
+        res = client.get(f"/runs/{run_id}/logs/stderr")
+
+        assert res.status_code == 200
+        assert res.content == content
+
+    @pytest.mark.parametrize("offset", [-1, 0, 1])
+    @pytest.mark.parametrize("chunks", [1, 3])
+    def test_log_around_the_chunk_size_is_returned_completely(
+        self, mocker: "MockerFixture", tmp_path: Path, chunks: int, offset: int
+    ) -> None:
+        from sapporo.run import LOG_CHUNK_SIZE
+
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-00000000e005"
+        size = LOG_CHUNK_SIZE * chunks + offset
+        content = bytes(i % 251 for i in range(size))
+        _create_run_dir_with_log(tmp_path, run_id, "stdout", content)
+
+        res = client.get(f"/runs/{run_id}/logs/stdout")
+
+        assert res.status_code == 200
+        assert res.headers["content-length"] == str(size)
+        assert res.content == content
+
+    @pytest.mark.parametrize("log_name", _LOG_NAMES)
+    @pytest.mark.parametrize("state", ["QUEUED", "RUNNING", "DELETED"])
+    def test_run_without_the_log_file_returns_404(
+        self, mocker: "MockerFixture", tmp_path: Path, state: str, log_name: str
+    ) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-00000000e006"
+        create_run_dir(tmp_path, run_id, state=state)
+
+        res = client.get(f"/runs/{run_id}/logs/{log_name}")
+
+        assert res.status_code == 404
+        assert res.json() == {"msg": f"Log {log_name} not found.", "status_code": 404}
+        assert wes_schema_errors("ErrorResponse", res.json()) == []
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/runs/00000000-0000-0000-0000-ffffffffffff/logs/stdout",
+            "/runs/00000000-0000-0000-0000-ffffffffffff/logs/stderr",
+            "/runs/does-not-exist/logs/stdout",
+            "/runs/../logs/stderr",
+        ],
+    )
+    def test_unknown_run_returns_404(self, mocker: "MockerFixture", tmp_path: Path, path: str) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+
+        res = client.get(path)
+
+        assert res.status_code == 404
+        assert res.json()["status_code"] == 404
+
+    @pytest.mark.parametrize("log_name", ["", "stdout.log", "STDOUT", "system_logs", "cmd", "../state.txt", "stdout/x"])
+    def test_other_log_name_returns_404(self, mocker: "MockerFixture", tmp_path: Path, log_name: str) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-00000000e007"
+        create_run_dir(tmp_path, run_id, stdout_content="out", stderr_content="err", cmd="docker run secret-cmd")
+
+        res = client.get(f"/runs/{run_id}/logs/{log_name}")
+
+        assert res.status_code == 404
+        assert "secret-cmd" not in res.text
+
+    @pytest.mark.parametrize("log_name", _LOG_NAMES)
+    def test_symlinked_log_returns_404(self, mocker: "MockerFixture", tmp_path: Path, log_name: str) -> None:
+        from sapporo.config import RUN_DIR_STRUCTURE
+
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-00000000e008"
+        rd = create_run_dir(tmp_path, run_id)
+        secret = tmp_path / "secret.txt"
+        secret.write_text("top secret", encoding="utf-8")
+        rd.joinpath(RUN_DIR_STRUCTURE[log_name]).symlink_to(secret)
+
+        res = client.get(f"/runs/{run_id}/logs/{log_name}")
+
+        assert res.status_code == 404
+        assert "top secret" not in res.text
+
+    def test_fifo_in_place_of_log_returns_404(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        from sapporo.config import RUN_DIR_STRUCTURE
+
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-00000000e009"
+        rd = create_run_dir(tmp_path, run_id)
+        os.mkfifo(rd / RUN_DIR_STRUCTURE["stderr"])
+
+        res = client.get(f"/runs/{run_id}/logs/stderr")
+
+        assert res.status_code == 404
+
+    @pytest.mark.parametrize("method", ["post", "put", "delete"])
+    def test_other_method_returns_405(self, mocker: "MockerFixture", tmp_path: Path, method: str) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-00000000e00a"
+        rd = create_run_dir(tmp_path, run_id, stdout_content="out")
+
+        res = getattr(client, method)(f"/runs/{run_id}/logs/stdout")
+
+        assert res.status_code == 405
+        assert rd.joinpath("stdout.log").read_text(encoding="utf-8") == "out"
+
+    @settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+    @given(content=st.binary(max_size=4096), log_name=st.sampled_from(_LOG_NAMES))
+    def test_pbt_any_bytes_are_returned_unchanged(
+        self, mocker: "MockerFixture", tmp_path: Path, content: bytes, log_name: str
+    ) -> None:
+        from uuid import uuid4
+
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = str(uuid4())
+        _create_run_dir_with_log(tmp_path, run_id, log_name, content)
+
+        res = client.get(f"/runs/{run_id}/logs/{log_name}")
+
+        assert res.status_code == 200
+        assert res.headers["content-length"] == str(len(content))
+        assert res.content == content
+
+    @pytest.mark.parametrize("log_name", _LOG_NAMES)
+    def test_with_auth_enabled_no_token_returns_401(self, auth_env: tuple[TestClient, Path], log_name: str) -> None:
+        client, run_dir = auth_env
+        run_id = "aabbccdd-0000-0000-0000-00000000e00b"
+        create_run_dir(run_dir, run_id, username="test-user", stdout_content="out", stderr_content="err")
+
+        res = client.get(f"/runs/{run_id}/logs/{log_name}")
+
+        assert res.status_code == 401
+        assert "out" not in res.text
+        assert "err" not in res.text
+
+    @pytest.mark.parametrize("log_name", _LOG_NAMES)
+    def test_with_auth_enabled_owner_gets_the_log(self, auth_env: tuple[TestClient, Path], log_name: str) -> None:
+        client, run_dir = auth_env
+        token = _get_auth_token(client)
+        run_id = "aabbccdd-0000-0000-0000-00000000e00c"
+        create_run_dir(run_dir, run_id, username="test-user", stdout_content="owner log", stderr_content="owner log")
+
+        res = client.get(f"/runs/{run_id}/logs/{log_name}", headers={"Authorization": f"Bearer {token}"})
+
+        assert (res.status_code, res.text) == (200, "owner log")
+
+    @pytest.mark.parametrize("log_name", _LOG_NAMES)
+    def test_with_auth_enabled_other_user_gets_403(self, auth_env: tuple[TestClient, Path], log_name: str) -> None:
+        client, run_dir = auth_env
+        token = _get_auth_token(client)
+        run_id = "aabbccdd-0000-0000-0000-00000000e00d"
+        create_run_dir(run_dir, run_id, username="other-user", stdout_content="private", stderr_content="private")
+
+        res = client.get(f"/runs/{run_id}/logs/{log_name}", headers={"Authorization": f"Bearer {token}"})
+
+        assert res.status_code == 403
+        assert "private" not in res.text
 
 
 # === OpenAPI document ===
@@ -1034,7 +1254,62 @@ class TestGetRunLog:
 
         assert res.status_code == 200
         assert "stdout" not in res.json()["run_log"]
-        assert res.json()["run_log"]["stderr"] == "err"
+        assert res.json()["run_log"]["stderr"].endswith(f"/runs/{run_id}/logs/stderr")
+        assert "secret" not in res.text
+
+    def test_stdout_and_stderr_are_urls_under_base_url(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        from sapporo.config import AppConfig
+
+        client = create_test_client(mocker, tmp_path, AppConfig(base_url="https://wes.example.org/api"))
+        run_id = "aabbccdd-0000-0000-0000-000000000710"
+        create_run_dir(tmp_path, run_id, stdout_content="engine output", stderr_content="engine error")
+
+        res = client.get(f"/runs/{run_id}")
+
+        assert res.status_code == 200
+        run_log = res.json()["run_log"]
+        assert run_log["stdout"] == f"https://wes.example.org/api/runs/{run_id}/logs/stdout"
+        assert run_log["stderr"] == f"https://wes.example.org/api/runs/{run_id}/logs/stderr"
+        assert "engine output" not in res.text
+        assert "engine error" not in res.text
+
+    @pytest.mark.parametrize("url_prefix", ["/ga4gh/wes/v1", "/sapporo/api", ""])
+    def test_stdout_and_stderr_urls_return_the_logs(
+        self, mocker: "MockerFixture", tmp_path: Path, url_prefix: str
+    ) -> None:
+        from sapporo.config import AppConfig
+
+        client = create_test_client(mocker, tmp_path, AppConfig(url_prefix=url_prefix))
+        run_id = "aabbccdd-0000-0000-0000-000000000711"
+        create_run_dir(tmp_path, run_id, stdout_content="engine output\n", stderr_content="engine error\n")
+
+        run_log = client.get(f"/runs/{run_id}").json()["run_log"]
+        stdout = client.get(urlsplit(run_log["stdout"]).path)
+        stderr = client.get(urlsplit(run_log["stderr"]).path)
+
+        assert urlsplit(run_log["stdout"]).path == f"{url_prefix}/runs/{run_id}/logs/stdout"
+        assert (stdout.status_code, stdout.text) == (200, "engine output\n")
+        assert (stderr.status_code, stderr.text) == (200, "engine error\n")
+
+    def test_run_without_log_files_has_no_stdout_and_stderr_keys(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-000000000712"
+        create_run_dir(tmp_path, run_id, state="QUEUED")
+
+        run_log = client.get(f"/runs/{run_id}").json()["run_log"]
+
+        assert "stdout" not in run_log
+        assert "stderr" not in run_log
+
+    def test_empty_log_file_has_url(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        run_id = "aabbccdd-0000-0000-0000-000000000713"
+        create_run_dir(tmp_path, run_id, state="RUNNING", stdout_content="", stderr_content="")
+
+        run_log = client.get(f"/runs/{run_id}").json()["run_log"]
+
+        assert run_log["stdout"].endswith(f"/runs/{run_id}/logs/stdout")
+        assert run_log["stderr"].endswith(f"/runs/{run_id}/logs/stderr")
 
     def test_running_run_has_no_key_for_a_field_without_value(self, mocker: "MockerFixture", tmp_path: Path) -> None:
         client = _client_with_mock_run_tasks(mocker, tmp_path)

@@ -21,6 +21,8 @@ When authentication is enabled, each run is associated with a username, ensuring
 | `/runs/{run_id}/status` | GET | |
 | `/runs/{run_id}/outputs` | GET | |
 | `/runs/{run_id}/outputs/{path}` | GET | |
+| `/runs/{run_id}/logs/stdout` | GET | |
+| `/runs/{run_id}/logs/stderr` | GET | |
 | `/runs/{run_id}/ro-crate` | GET | |
 | `/runs/{run_id}` | DELETE | |
 | `/runs` | DELETE | Bulk delete (sapporo 2.1.0+) |
