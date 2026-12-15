@@ -111,6 +111,8 @@ Two fields have a format of their own:
 }
 ```
 
+`workflow_type_versions` and `workflow_engine_versions` list the versions that `POST /runs` accepts (see [WES Compatibility - Engine and Versions of `POST /runs`](wes-compatibility.md#engine-and-versions-of-post-runs)). Write one or more versions for each workflow type, because `workflow_type_version` is a required field: if the list of a type is empty, `POST /runs` returns 400 for every request of that type. If a workflow language has no version of its own, write one value that the clients send, as the default file does with `1.0` for `SMK`.
+
 `POST /runs` rejects `workflow_engine_parameters` that contain `;`, `|`, `&`, `$`, `` ` ``, `(`, `)`, `{`, `}`, `!`, a newline, a carriage return or a NUL character. The `name` and `default_value` of `default_workflow_engine_parameters` must not contain these characters either, because `run.sh` receives the defaults in the same way. If a default contains one of them, sapporo does not start.
 
 ## executable_workflows.json

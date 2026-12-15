@@ -80,9 +80,11 @@ If an optional field has no value, sapporo leaves the key out of the response. s
 
 `next_page_token` of `GET /runs` is an empty string on the last page.
 
-### `POST /runs` Without `workflow_engine`
+### Engine and Versions of `POST /runs`
 
 `workflow_engine` is optional, as in WES. If a request has no `workflow_engine`, sapporo uses the engine that `default_workflow_engines` of `GET /service-info` gives for the workflow type. If the service has no default engine for that type, `POST /runs` returns 400. If a request has `workflow_engine_version` but no `workflow_engine`, `POST /runs` also returns 400, because WES requires `workflow_engine` in that case.
+
+WES requires that `workflow_type_version` and `workflow_engine_version` are versions that the service supports. sapporo compares both values with the lists of `GET /service-info`. If `workflow_type_version` is not in `workflow_type_versions` of the workflow type, `POST /runs` returns 400. If a request has `workflow_engine_version` and the value is not in `workflow_engine_versions` of the workflow engine, `POST /runs` also returns 400. sapporo compares the versions as strings, and only an exact match is valid. For example, with the default lists, `v1.2` is a valid `workflow_type_version` of CWL, and `1.2` is not.
 
 ### Service Type and URL Path
 

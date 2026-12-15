@@ -110,15 +110,21 @@ def validate_wf_type_and_version(
 ) -> tuple[str, str]:
     """Validate the wf_type and wf_type_version.
 
-    Both wf_type and wf_type_version are required.
+    Both wf_type and wf_type_version are required. wf_type_version must be one of the versions
+    that service-info lists for wf_type, so a type without a listed version accepts no request.
     """
     service_info = create_service_info()
-    wf_types = service_info.workflow_type_versions.keys()
+    wf_type_versions = service_info.workflow_type_versions
 
-    if wf_type not in wf_types:
-        raise_bad_request(f"Invalid workflow_type: {wf_type}, please select from {wf_types}")
+    if wf_type not in wf_type_versions:
+        raise_bad_request(f"Invalid workflow_type: {wf_type}, please select from {list(wf_type_versions)}")
     if not wf_type_version:
         raise_bad_request("workflow_type_version is required.")
+    listed_versions = wf_type_versions[wf_type].workflow_type_version or []
+    if wf_type_version not in listed_versions:
+        raise_bad_request(
+            f"Invalid workflow_type_version: {wf_type_version}, the versions of workflow_type {wf_type} in service-info are {listed_versions}"
+        )
 
     return wf_type, wf_type_version
 
@@ -131,21 +137,28 @@ def validate_wf_engine_type_and_version(
     """Validate the wf_engine and wf_engine_version.
 
     A request without wf_engine runs on the default engine of its workflow type. wf_engine_version
-    is optional, and WES requires wf_engine when it is given.
+    is optional, and WES requires wf_engine when it is given. A given wf_engine_version must be one
+    of the versions that service-info lists for wf_engine.
     """
     service_info = create_service_info()
-    wf_engines = service_info.workflow_engine_versions.keys()
+    wf_engine_versions = service_info.workflow_engine_versions
     if not wf_engine:
         if wf_engine_version:
             raise_bad_request("workflow_engine is required when workflow_engine_version is given.")
         default_wf_engine = service_info.default_workflow_engines.get(wf_type or "")
         if default_wf_engine is None:
             raise_bad_request(
-                f"workflow_engine is required: this service has no default workflow engine for workflow_type {wf_type}, please select from {wf_engines}"
+                f"workflow_engine is required: this service has no default workflow engine for workflow_type {wf_type}, please select from {list(wf_engine_versions)}"
             )
         wf_engine = default_wf_engine
-    if wf_engine not in wf_engines:
-        raise_bad_request(f"Invalid workflow_engine: {wf_engine}, please select from {wf_engines}")
+    if wf_engine not in wf_engine_versions:
+        raise_bad_request(f"Invalid workflow_engine: {wf_engine}, please select from {list(wf_engine_versions)}")
+    if wf_engine_version:
+        listed_versions = wf_engine_versions[wf_engine].workflow_engine_version or []
+        if wf_engine_version not in listed_versions:
+            raise_bad_request(
+                f"Invalid workflow_engine_version: {wf_engine_version}, the versions of workflow_engine {wf_engine} in service-info are {listed_versions}"
+            )
 
     return wf_engine, wf_engine_version
 
