@@ -672,6 +672,238 @@ def test_validate_wf_engine_type_and_version_with_explicit_version_returns_it(mo
     assert isinstance(version, str)
 
 
+# === validate_wf_type_and_version, validate_wf_engine_type_and_version: names in the error message ===
+
+
+def test_validate_wf_type_and_version_with_invalid_type_names_the_types_as_a_list(mocker: "MockerFixture") -> None:
+    mocker.patch("sapporo.validator.create_service_info", return_value=_make_service_info())
+
+    with pytest.raises(HTTPException) as exc_info:
+        validate_wf_type_and_version("INVALID", "v1.0")
+
+    assert str(exc_info.value.detail).endswith("['CWL', 'WDL']")
+
+
+def test_validate_wf_engine_type_and_version_with_invalid_engine_names_the_engines_as_a_list(
+    mocker: "MockerFixture",
+) -> None:
+    mocker.patch("sapporo.validator.create_service_info", return_value=_make_service_info())
+
+    with pytest.raises(HTTPException) as exc_info:
+        validate_wf_engine_type_and_version("INVALID", None)
+
+    assert str(exc_info.value.detail).endswith("['cwltool', 'nextflow']")
+
+
+# === validate_wf_type_and_version: versions that service-info lists ===
+
+
+@pytest.mark.parametrize("wf_type_version", ["v1.0", "v1.1"])
+def test_validate_wf_type_and_version_with_each_listed_version_returns_it(
+    mocker: "MockerFixture", wf_type_version: str
+) -> None:
+    mocker.patch("sapporo.validator.create_service_info", return_value=_make_service_info())
+
+    assert validate_wf_type_and_version("CWL", wf_type_version) == ("CWL", wf_type_version)
+
+
+@pytest.mark.parametrize(
+    "wf_type_version",
+    [
+        "999.999",
+        "v1.2",
+        "1.0",
+        "V1.0",
+        "v1",
+        "v1.0.0",
+        " v1.0",
+        "v1.0 ",
+        "v1.0\n",
+        "v1.0,v1.1",
+        "['v1.0', 'v1.1']",
+    ],
+)
+def test_validate_wf_type_and_version_with_unlisted_version_raises_400(
+    mocker: "MockerFixture", wf_type_version: str
+) -> None:
+    mocker.patch("sapporo.validator.create_service_info", return_value=_make_service_info())
+
+    with pytest.raises(HTTPException) as exc_info:
+        validate_wf_type_and_version("CWL", wf_type_version)
+
+    assert exc_info.value.status_code == 400
+    assert "Invalid workflow_type_version" in str(exc_info.value.detail)
+
+
+def test_validate_wf_type_and_version_with_version_of_another_type_raises_400(mocker: "MockerFixture") -> None:
+    mocker.patch("sapporo.validator.create_service_info", return_value=_make_service_info())
+
+    with pytest.raises(HTTPException) as exc_info:
+        validate_wf_type_and_version("WDL", "v1.0")
+
+    assert exc_info.value.status_code == 400
+
+
+def test_validate_wf_type_and_version_with_unlisted_version_names_the_listed_versions(
+    mocker: "MockerFixture",
+) -> None:
+    mocker.patch("sapporo.validator.create_service_info", return_value=_make_service_info())
+
+    with pytest.raises(HTTPException) as exc_info:
+        validate_wf_type_and_version("CWL", "999.999")
+
+    detail = str(exc_info.value.detail)
+    assert "999.999" in detail
+    assert "v1.0" in detail
+    assert "v1.1" in detail
+
+
+@pytest.mark.parametrize("listed_versions", [[], None])
+def test_validate_wf_type_and_version_with_empty_version_list_raises_400_for_every_version(
+    mocker: "MockerFixture", listed_versions: list[str] | None
+) -> None:
+    si = _make_service_info(
+        wf_type_versions={"CWL": WorkflowTypeVersion(workflow_type_version=listed_versions)},
+    )
+    mocker.patch("sapporo.validator.create_service_info", return_value=si)
+
+    with pytest.raises(HTTPException) as exc_info:
+        validate_wf_type_and_version("CWL", "v1.0")
+
+    assert exc_info.value.status_code == 400
+    assert "Invalid workflow_type_version" in str(exc_info.value.detail)
+
+
+@given(wf_type_version=st.one_of(st.text(), st.sampled_from(["v1.0", "v1.1", "1.0"])))
+def test_validate_wf_type_and_version_pbt_accepts_only_listed_versions(wf_type_version: str) -> None:
+    from unittest.mock import patch
+
+    with patch("sapporo.validator.create_service_info", return_value=_make_service_info()):
+        if wf_type_version in ("v1.0", "v1.1"):
+            assert validate_wf_type_and_version("CWL", wf_type_version) == ("CWL", wf_type_version)
+        else:
+            with pytest.raises(HTTPException) as exc_info:
+                validate_wf_type_and_version("CWL", wf_type_version)
+            assert exc_info.value.status_code == 400
+
+
+# === validate_wf_engine_type_and_version: versions that service-info lists ===
+
+
+@pytest.mark.parametrize("wf_engine_version", ["999", "22.04", "3.1.0", "v3.1", "3", " 3.1", "3.1 ", "3.1\n"])
+def test_validate_wf_engine_type_and_version_with_unlisted_version_raises_400(
+    mocker: "MockerFixture", wf_engine_version: str
+) -> None:
+    mocker.patch("sapporo.validator.create_service_info", return_value=_make_service_info())
+
+    with pytest.raises(HTTPException) as exc_info:
+        validate_wf_engine_type_and_version("cwltool", wf_engine_version)
+
+    assert exc_info.value.status_code == 400
+    assert "Invalid workflow_engine_version" in str(exc_info.value.detail)
+
+
+def test_validate_wf_engine_type_and_version_with_unlisted_version_names_the_listed_versions(
+    mocker: "MockerFixture",
+) -> None:
+    mocker.patch("sapporo.validator.create_service_info", return_value=_make_service_info())
+
+    with pytest.raises(HTTPException) as exc_info:
+        validate_wf_engine_type_and_version("cwltool", "999")
+
+    detail = str(exc_info.value.detail)
+    assert "999" in detail
+    assert "3.1" in detail
+    assert "22.04" not in detail
+
+
+@pytest.mark.parametrize("listed_versions", [[], None])
+def test_validate_wf_engine_type_and_version_with_empty_version_list_raises_400_for_every_version(
+    mocker: "MockerFixture", listed_versions: list[str] | None
+) -> None:
+    si = _make_service_info(
+        wf_engine_versions={"cwltool": WorkflowEngineVersion(workflow_engine_version=listed_versions)},
+    )
+    mocker.patch("sapporo.validator.create_service_info", return_value=si)
+
+    with pytest.raises(HTTPException) as exc_info:
+        validate_wf_engine_type_and_version("cwltool", "3.1")
+
+    assert exc_info.value.status_code == 400
+    assert "Invalid workflow_engine_version" in str(exc_info.value.detail)
+
+
+def test_validate_wf_engine_type_and_version_with_empty_string_version_is_accepted(mocker: "MockerFixture") -> None:
+    mocker.patch("sapporo.validator.create_service_info", return_value=_make_service_info())
+
+    engine, version = validate_wf_engine_type_and_version("cwltool", "")
+
+    assert engine == "cwltool"
+    assert not version
+
+
+def test_validate_wf_engine_type_and_version_with_listed_version_of_default_engine_raises_400(
+    mocker: "MockerFixture",
+) -> None:
+    service_info = _make_service_info().model_copy(update={"default_workflow_engines": {"CWL": "cwltool"}})
+    mocker.patch("sapporo.validator.create_service_info", return_value=service_info)
+
+    with pytest.raises(HTTPException) as exc_info:
+        validate_wf_engine_type_and_version(None, "3.1", "CWL")
+
+    assert exc_info.value.status_code == 400
+    assert "workflow_engine is required" in str(exc_info.value.detail)
+
+
+@given(wf_engine_version=st.one_of(st.none(), st.text(), st.sampled_from(["3.1", "22.04"])))
+def test_validate_wf_engine_type_and_version_pbt_accepts_only_listed_versions(wf_engine_version: str | None) -> None:
+    from unittest.mock import patch
+
+    with patch("sapporo.validator.create_service_info", return_value=_make_service_info()):
+        if not wf_engine_version or wf_engine_version == "3.1":
+            assert validate_wf_engine_type_and_version("cwltool", wf_engine_version) == ("cwltool", wf_engine_version)
+        else:
+            with pytest.raises(HTTPException) as exc_info:
+                validate_wf_engine_type_and_version("cwltool", wf_engine_version)
+            assert exc_info.value.status_code == 400
+
+
+# === validate_run_request: versions that service-info lists ===
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "expected_msg"),
+    [
+        ("wf_type_version", "999.999", "Invalid workflow_type_version"),
+        ("wf_engine_version", "999", "Invalid workflow_engine_version"),
+    ],
+)
+def test_validate_run_request_with_unlisted_version_raises_400(
+    mocker: "MockerFixture", field: str, value: str, expected_msg: str
+) -> None:
+    mocker.patch("sapporo.validator.create_service_info", return_value=_make_service_info())
+    mocker.patch("sapporo.validator.create_executable_wfs", return_value=ExecutableWorkflows(workflows=[]))
+    kwargs: dict[str, Any] = {
+        "wf_params": None,
+        "wf_type": "CWL",
+        "wf_type_version": "v1.0",
+        "tags": None,
+        "wf_engine": "cwltool",
+        "wf_engine_version": "3.1",
+        "wf_engine_parameters": None,
+        "wf_url": "https://example.com/wf.cwl",
+        "wf_attachment": [],
+        "wf_attachment_obj": None,
+    }
+    kwargs[field] = value
+
+    with pytest.raises(HTTPException) as exc_info:
+        validate_run_request(**kwargs)
+
+    assert exc_info.value.status_code == 400
+    assert expected_msg in str(exc_info.value.detail)
+
+
 # === validate_run_id: additional edge cases ===
 
 

@@ -129,6 +129,7 @@ curl -s $SAPPORO_ENDPOINT/runs/$RUN_ID/logs/stderr
 API errors (4xx/5xx) return `{"msg": "...", "status_code": N}`. Common ones:
 
 - `400 Invalid workflow_url: ... only registered workflows can be executed ...`: the server runs only registered workflows. Check `GET /executable-workflows`
+- `400 Invalid workflow_type_version: ...` or `400 Invalid workflow_engine_version: ...`: the server does not list that version. Send a version of `workflow_type_versions` or `workflow_engine_versions` in `GET /service-info`, exactly as written there
 - `404 Run ID <run_id> not found.`: the `run_id` does not exist
 
 ## End-to-end example: CWL trimming + QC

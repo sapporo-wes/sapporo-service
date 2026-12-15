@@ -9,7 +9,9 @@
     },
     "WDL": {
       "workflow_type_version": [
-        "1.0"
+        "draft-2",
+        "1.0",
+        "1.1"
       ]
     },
     "NFL": {

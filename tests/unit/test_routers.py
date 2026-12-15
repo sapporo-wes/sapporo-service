@@ -1068,6 +1068,53 @@ class TestRunWorkflow:
         assert res.status_code == 400
 
     @pytest.mark.parametrize("as_json", [False, True])
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("workflow_type_version", "999.999"),
+            ("workflow_type_version", "1.0"),
+            ("workflow_engine_version", "999"),
+        ],
+    )
+    def test_version_that_service_info_does_not_list_returns_400_and_creates_no_run(
+        self, mocker: "MockerFixture", tmp_path: Path, as_json: bool, field: str, value: str
+    ) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+
+        res = _post_run_json(client, **{field: value}) if as_json else _post_run_form(client, **{field: value})
+
+        assert res.status_code == 400
+        assert res.json()["status_code"] == 400
+        assert f"Invalid {field}: {value}" in res.json()["msg"]
+        assert wes_schema_errors("ErrorResponse", res.json()) == []
+        assert not list(tmp_path.glob("*/*/run_request.json"))
+
+    @pytest.mark.parametrize("as_json", [False, True])
+    def test_every_version_that_service_info_lists_is_accepted(
+        self, mocker: "MockerFixture", tmp_path: Path, as_json: bool
+    ) -> None:
+        client = _client_with_mock_run_tasks(mocker, tmp_path)
+        service_info = client.get("/service-info").json()
+        requests = [
+            {
+                "workflow_type": wf_type,
+                "workflow_type_version": version,
+                "workflow_engine": service_info["default_workflow_engines"][wf_type],
+            }
+            for wf_type, versions in service_info["workflow_type_versions"].items()
+            for version in versions["workflow_type_version"]
+        ] + [
+            {"workflow_engine": wf_engine, "workflow_engine_version": version}
+            for wf_engine, versions in service_info["workflow_engine_versions"].items()
+            for version in versions["workflow_engine_version"]
+        ]
+
+        assert requests
+        for request in requests:
+            res = _post_run_json(client, **request) if as_json else _post_run_form(client, **request)
+            assert res.status_code == 200, (request, res.json())
+
+    @pytest.mark.parametrize("as_json", [False, True])
     def test_without_workflow_engine_uses_default_engine_of_type(
         self, mocker: "MockerFixture", tmp_path: Path, as_json: bool
     ) -> None:

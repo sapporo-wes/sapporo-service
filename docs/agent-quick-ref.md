@@ -53,7 +53,7 @@ curl -s $SAPPORO_ENDPOINT/runs/$RUN_ID/logs/stderr               # standard erro
 | `cwltool` | `CWL` | `v1.0`, `v1.1`, `v1.2` |
 | `toil` | `CWL` | `v1.0`, `v1.1`, `v1.2` |
 | `ep3` | `CWL` | `v1.0`, `v1.1`, `v1.2` |
-| `cromwell` | `WDL` | `1.0` |
+| `cromwell` | `WDL` | `draft-2`, `1.0`, `1.1` |
 | `nextflow` | `NFL` | `DSL2` |
 | `snakemake` | `SMK` | `1.0` |
 | `streamflow` | `CWL` | `v1.0`, `v1.1`, `v1.2` |
